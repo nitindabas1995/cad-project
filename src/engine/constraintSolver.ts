@@ -1,4 +1,6 @@
 import type {
+  CadLoftStation,
+  CadProgramIR,
   ConstraintRelation,
   ConstraintSolverReport,
   ExtractedBlueprintSpec,
@@ -6,6 +8,209 @@ import type {
   ToleranceEnvelope,
   ToleranceStackupResult,
 } from './types';
+
+function round3(n: number): number {
+  return Number(n.toFixed(3));
+}
+
+function scaleLoftStations(
+  stations: CadLoftStation[],
+  rScale: number,
+  zScale: number,
+): CadLoftStation[] {
+  return stations.map((st) => ({
+    ...st,
+    zMm: round3(st.zMm * zScale),
+    ...(typeof st.radiusMm === 'number' ? { radiusMm: round3(Math.max(1.0, st.radiusMm * rScale)) } : {}),
+    ...(typeof st.rxMm === 'number' ? { rxMm: round3(Math.max(1.0, st.rxMm * rScale)) } : {}),
+    ...(typeof st.ryMm === 'number' ? { ryMm: round3(Math.max(1.0, st.ryMm * rScale)) } : {}),
+    ...(typeof st.widthMm === 'number' ? { widthMm: round3(Math.max(2.0, st.widthMm * rScale)) } : {}),
+    ...(typeof st.heightMm === 'number' ? { heightMm: round3(Math.max(2.0, st.heightMm * rScale)) } : {}),
+    ...(typeof st.cornerRadiusMm === 'number'
+      ? { cornerRadiusMm: round3(Math.max(0.4, st.cornerRadiusMm * rScale)) }
+      : {}),
+    ...(Array.isArray(st.polygon)
+      ? {
+          polygon: st.polygon.map(([x, y]) => [round3(x * rScale), round3(y * rScale)] as [number, number]),
+        }
+      : {}),
+  }));
+}
+
+function syncCadProgramToFeatureChange(
+  prog: CadProgramIR,
+  featureKey: string,
+  prevVal: number,
+  nextVal: number,
+): void {
+  if (!Number.isFinite(prevVal) || prevVal <= 0 || !Number.isFinite(nextVal) || nextVal <= 0) {
+    return;
+  }
+
+  if (featureKey === 'flange_od' || featureKey === 'shroud_od') {
+    const rScale = Math.max(0.55, Math.min(1.85, nextVal / prevVal));
+    if (prog.base.kind === 'revolve') {
+      prog.base.start = [round3(prog.base.start[0] * rScale), prog.base.start[1]];
+      prog.base.segments = prog.base.segments.map((seg) => ({
+        ...seg,
+        to: [round3(seg.to[0] * rScale), seg.to[1]],
+        ...(seg.via ? { via: [round3(seg.via[0] * rScale), seg.via[1]] } : {}),
+      }));
+    } else if (prog.base.kind === 'extrude') {
+      prog.base.polygon = prog.base.polygon.map(([x, y]) => [round3(x * rScale), round3(y * rScale)]);
+    } else if (prog.base.kind === 'loft') {
+      prog.base.stations = scaleLoftStations(prog.base.stations, rScale, 1);
+    }
+
+    prog.operations = prog.operations.map((op) => {
+      if (op.op === 'cylinder_add' || op.op === 'cylinder_cut') {
+        const isZ = (op.axis ?? 'Z') === 'Z';
+        return {
+          ...op,
+          radiusMm: isZ ? round3(Math.max(1.0, op.radiusMm * rScale)) : op.radiusMm,
+          lengthMm: isZ ? op.lengthMm : round3(Math.max(2.0, op.lengthMm * rScale)),
+          originMm: [
+            round3(op.originMm[0] * rScale),
+            round3(op.originMm[1] * rScale),
+            op.originMm[2],
+          ],
+        };
+      }
+      if (op.op === 'bolt_circle_cut') {
+        return {
+          ...op,
+          bcdDiameterMm: round3(Math.max(8.0, op.bcdDiameterMm * rScale)),
+        };
+      }
+      if (op.op === 'loft_add' || op.op === 'loft_cut') {
+        return {
+          ...op,
+          stations: scaleLoftStations(op.stations, rScale, 1),
+        };
+      }
+      if (op.op === 'polar_blade_array') {
+        return {
+          ...op,
+          innerRadiusMm: round3(Math.max(2.0, op.innerRadiusMm * rScale)),
+          outerRadiusMm: round3(Math.max(4.0, op.outerRadiusMm * rScale)),
+        };
+      }
+      if (op.op === 'box_add' || op.op === 'box_cut') {
+        return {
+          ...op,
+          centerMm: [
+            round3(op.centerMm[0] * rScale),
+            round3(op.centerMm[1] * rScale),
+            op.centerMm[2],
+          ],
+        };
+      }
+      return op;
+    });
+    return;
+  }
+
+  if (featureKey === 'axial_length') {
+    const zScale = Math.max(0.55, Math.min(1.85, nextVal / prevVal));
+    if (prog.base.kind === 'revolve') {
+      prog.base.start = [prog.base.start[0], round3(prog.base.start[1] * zScale)];
+      prog.base.segments = prog.base.segments.map((seg) => ({
+        ...seg,
+        to: [seg.to[0], round3(seg.to[1] * zScale)],
+        ...(seg.via ? { via: [seg.via[0], round3(seg.via[1] * zScale)] } : {}),
+      }));
+    } else if (prog.base.kind === 'extrude') {
+      prog.base.thicknessMm = round3(Math.max(2.0, prog.base.thicknessMm * zScale));
+      if (typeof prog.base.zStartMm === 'number') {
+        prog.base.zStartMm = round3(prog.base.zStartMm * zScale);
+      }
+    } else if (prog.base.kind === 'loft') {
+      prog.base.stations = scaleLoftStations(prog.base.stations, 1, zScale);
+    }
+
+    prog.operations = prog.operations.map((op) => {
+      if (op.op === 'cylinder_add' || op.op === 'cylinder_cut') {
+        const isZ = (op.axis ?? 'Z') === 'Z';
+        return {
+          ...op,
+          lengthMm: isZ ? round3(Math.max(2.0, op.lengthMm * zScale)) : op.lengthMm,
+          originMm: [op.originMm[0], op.originMm[1], round3(op.originMm[2] * zScale)],
+        };
+      }
+      if (op.op === 'bolt_circle_cut') {
+        return {
+          ...op,
+          zStartMm: round3(op.zStartMm * zScale),
+          depthMm: round3(Math.max(3.0, op.depthMm * zScale)),
+        };
+      }
+      if (op.op === 'loft_add' || op.op === 'loft_cut') {
+        return {
+          ...op,
+          stations: scaleLoftStations(op.stations, 1, zScale),
+        };
+      }
+      if (op.op === 'polar_blade_array') {
+        return {
+          ...op,
+          zStartMm: round3(op.zStartMm * zScale),
+          zEndMm: round3(op.zEndMm * zScale),
+        };
+      }
+      if (op.op === 'box_add' || op.op === 'box_cut') {
+        return {
+          ...op,
+          heightMm: round3(Math.max(1.5, op.heightMm * zScale)),
+          centerMm: [op.centerMm[0], op.centerMm[1], round3(op.centerMm[2] * zScale)],
+        };
+      }
+      return op;
+    });
+    return;
+  }
+
+  if (featureKey === 'bolt_count') {
+    const count = Math.max(3, Math.min(24, Math.round(nextVal)));
+    prog.operations = prog.operations.map((op) =>
+      op.op === 'bolt_circle_cut'
+        ? { ...op, count, label: `${count} × Ø${op.holeDiameterMm} mm Bolts on Ø${op.bcdDiameterMm} BCD` }
+        : op,
+    );
+    return;
+  }
+
+  if (featureKey === 'vane_count') {
+    const count = Math.max(3, Math.min(24, Math.round(nextVal)));
+    prog.operations = prog.operations.map((op) =>
+      op.op === 'polar_blade_array'
+        ? { ...op, count, label: `${count} × Polar Blades / Fins` }
+        : op,
+    );
+    return;
+  }
+
+  if (featureKey === 'vane_exit_angle') {
+    prog.operations = prog.operations.map((op) =>
+      op.op === 'polar_blade_array'
+        ? { ...op, twistDeg: Number(nextVal.toFixed(1)) }
+        : op,
+    );
+    return;
+  }
+
+  if (featureKey === 'vane_thickness') {
+    const thick = Math.max(1.2, Math.min(8.0, Number(nextVal.toFixed(2))));
+    prog.operations = prog.operations.map((op) => {
+      if (op.op === 'polar_blade_array') {
+        return { ...op, thicknessMm: thick };
+      }
+      if (op.op === 'shell') {
+        return { ...op, thicknessMm: thick, label: `${thick} mm Wall Shell` };
+      }
+      return op;
+    });
+  }
+}
 
 export function getFeatureValue(
   spec: ExtractedBlueprintSpec,
@@ -89,6 +294,9 @@ export function updateFeatureNominal(
   if (Math.abs(clamped - prev) < 1e-6) return spec;
 
   target.nominal = Number(clamped.toFixed(3));
+  if (next.partFamily === 'custom_program' && next.cadProgram) {
+    syncCadProgramToFeatureChange(next.cadProgram, featureKey, prev, target.nominal);
+  }
   if (rationale) {
     next.resolutionAuditLog.unshift({
       id: `AUD-${String(next.resolutionAuditLog.length + 1).padStart(3, '0')}`,

@@ -490,6 +490,84 @@ test('Deterministic Parametric NLP Synthesizer (Impeller & Hollow Valve Body) an
   assert.equal(editBuilt.audit.isValid, true, 'Conversationally edited B-Rep must remain watertight in OCCT 8.0');
 });
 
+test('OpenCASCADE 8.0 watertight ASCII STL exporter emits valid facets matching solidMesh triangle count and integrates into Stage 5 bundle', async () => {
+  const { buildOcctBrepModel } = await import('./occtKernel');
+  const { generateOcctAsciiStl } = await import('./exporters');
+
+  const nozzle = cloneSpec(BENCHMARK_SPECS.find((b) => b.id === 'rkt-noz-laval')!);
+  const built = await buildOcctBrepModel(nozzle, 'NOMINAL');
+  const expectedFacets = Math.floor(built.solidMesh.triangles.length / 3);
+  assert.ok(expectedFacets > 100, `Expected >100 OCCT triangles, got ${expectedFacets}`);
+
+  const stl = generateOcctAsciiStl(built.solidMesh, `${nozzle.partNumber}_NOMINAL`);
+  assert.ok(stl.startsWith('solid RKT-NOZ-LAVAL_NOMINAL'));
+  assert.ok(stl.trimEnd().endsWith('endsolid RKT-NOZ-LAVAL_NOMINAL'));
+  const facetMatches = stl.match(/facet normal /g) ?? [];
+  assert.equal(facetMatches.length, expectedFacets);
+
+  const meshCfg = {
+    density: 'MEDIUM' as const,
+    boundaryLayers: 6,
+    growthRate: 1.2,
+    targetYPlus: 30,
+    solverFormat: 'ANSYS' as const,
+  };
+  const artifacts = buildAllEngineeringArtifacts(
+    nozzle,
+    evaluateConstraints(nozzle),
+    computeMetrologyAudit(nozzle, 'SECTION_A_A', 0.96, 'NOMINAL'),
+    computeAeroThermalReport(nozzle, meshCfg),
+    meshCfg,
+    'NOMINAL',
+    {
+      solidStep: built.solidStep,
+      fluidStep: built.fluidStep,
+      solidMesh: built.solidMesh,
+      audit: built.audit,
+    },
+  );
+  const stlArt = artifacts.find((a) => a.path === 'outputs/RKT-NOZ-LAVAL.stl');
+  assert.ok(stlArt, 'Expected RKT-NOZ-LAVAL.stl artifact');
+  assert.equal(stlArt.label, 'OpenCASCADE 8.0 Watertight Mesh (STL)');
+  assert.ok(stlArt.content.includes('solid RKT-NOZ-LAVAL_NOMINAL'));
+});
+
+test('Parametric updateFeatureNominal live-syncs custom_program CadProgramIR geometry in OCCT 8.0 and synthesized parts carry part-accurate feature labels', async () => {
+  const { buildOcctBrepModel } = await import('./occtKernel');
+  const { synthesizeCadProgramFromPrompt } = await import('./cadNlpCompiler');
+
+  const imp = synthesizeCadProgramFromPrompt(
+    'Design a 7-blade centrifugal impeller in Ti-6Al-4V: Ø72 mm outer diameter, Ø18 mm shaft bore, 26 mm hub height, 35 deg sweep, 4 lightening holes.',
+  );
+
+  // Verify synthesized impeller has accurate impeller labels (not leftover nozzle labels)
+  const allLabels = imp.spec.features.map((f) => f.label).join(' | ');
+  assert.ok(allLabels.includes('Impeller Backplate OD'), `Expected impeller label, got: ${allLabels}`);
+  assert.ok(!allLabels.includes('Sonic Throat'), `Impeller labels must not leak rocket nozzle labels: ${allLabels}`);
+
+  const baseBuilt = await buildOcctBrepModel(imp.spec, 'NOMINAL');
+  assert.equal(baseBuilt.audit.isValid, true);
+
+  // Update blade count (7 -> 10) and axial length (26 -> 32) via standard parametric slider helper
+  let updated = updateFeatureNominal(imp.spec, 'vane_count', 10);
+  updated = updateFeatureNominal(updated, 'axial_length', 32);
+
+  const bladeOp = updated.cadProgram?.operations.find((o) => o.op === 'polar_blade_array');
+  assert.ok(bladeOp && bladeOp.op === 'polar_blade_array' && bladeOp.count === 10);
+
+  const updatedBuilt = await buildOcctBrepModel(updated, 'NOMINAL');
+  assert.equal(updatedBuilt.audit.isValid, true, 'Updated custom_program must remain watertight in OCCT 8.0');
+  assert.ok(
+    updatedBuilt.audit.volumeCm3 > baseBuilt.audit.volumeCm3,
+    `Expected taller 10-blade impeller volume (${updatedBuilt.audit.volumeCm3}) > base (${baseBuilt.audit.volumeCm3})`,
+  );
+  assert.ok(
+    updatedBuilt.audit.faceCount > baseBuilt.audit.faceCount,
+    `Expected 10-blade impeller faces (${updatedBuilt.audit.faceCount}) > 7-blade (${baseBuilt.audit.faceCount})`,
+  );
+});
+
+
 
 
 

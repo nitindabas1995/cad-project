@@ -12,7 +12,7 @@ import {
   Sparkles,
   X,
 } from 'lucide-react';
-import { generateCadQueryScript } from '../engine/exporters';
+import { generateCadQueryScript, generateOcctAsciiStl } from '../engine/exporters';
 import { buildParametricTriangleMesh } from '../engine/meshBuilder';
 import type { OcctClientState } from '../engine/occtTypes';
 import { computeStructuralThermalFea, type BuildAxis } from '../engine/structuralDfm';
@@ -652,11 +652,11 @@ export function CadStage({
                         </div>
                       </div>
                     )}
-                    <div className="grid grid-cols-2 gap-1.5 pt-1">
+                    <div className="grid grid-cols-3 gap-1.5 pt-1">
                       <button
                         type="button"
                         onClick={() => onDownloadRealStep('solid')}
-                        className="py-1.5 px-2 rounded bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-500/40 text-cyan-200 text-[11px] font-mono inline-flex items-center justify-center gap-1 whitespace-nowrap transition-colors"
+                        className="py-1.5 px-1.5 rounded bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-500/40 text-cyan-200 text-[10.5px] font-mono inline-flex items-center justify-center gap-1 whitespace-nowrap transition-colors"
                       >
                         <Download className="w-3 h-3 shrink-0" />
                         <span>Solid .STEP</span>
@@ -664,10 +664,35 @@ export function CadStage({
                       <button
                         type="button"
                         onClick={() => onDownloadRealStep('fluid')}
-                        className="py-1.5 px-2 rounded bg-[#141D2F] hover:bg-[#1C2840] border border-[#2B3B59] text-[#CBD5E1] text-[11px] font-mono inline-flex items-center justify-center gap-1 whitespace-nowrap transition-colors"
+                        className="py-1.5 px-1.5 rounded bg-[#141D2F] hover:bg-[#1C2840] border border-[#2B3B59] text-[#CBD5E1] text-[10.5px] font-mono inline-flex items-center justify-center gap-1 whitespace-nowrap transition-colors"
                       >
                         <Download className="w-3 h-3 shrink-0 text-cyan-400" />
                         <span>Fluid .STEP</span>
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="cad-download-stl"
+                        disabled={!occtState.solidMesh}
+                        onClick={() => {
+                          if (!occtState.solidMesh) return;
+                          const stl = generateOcctAsciiStl(
+                            occtState.solidMesh,
+                            `${spec.partNumber}_${envelope}`,
+                          );
+                          const blob = new Blob([stl], { type: 'model/stl;charset=utf-8' });
+                          const url = URL.createObjectURL(blob);
+                          const a = document.createElement('a');
+                          a.href = url;
+                          a.download = `${spec.partNumber}_${envelope}.stl`;
+                          document.body.appendChild(a);
+                          a.click();
+                          document.body.removeChild(a);
+                          URL.revokeObjectURL(url);
+                        }}
+                        className="py-1.5 px-1.5 rounded bg-[#141D2F] hover:bg-[#1C2840] border border-[#2B3B59] text-[#CBD5E1] text-[10.5px] font-mono inline-flex items-center justify-center gap-1 whitespace-nowrap transition-colors disabled:opacity-50"
+                      >
+                        <Download className="w-3 h-3 shrink-0 text-emerald-400" />
+                        <span>Solid .STL</span>
                       </button>
                     </div>
                   </>

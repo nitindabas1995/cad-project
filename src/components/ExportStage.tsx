@@ -75,6 +75,7 @@ export function ExportStage({
           ? {
               solidStep: occtState.solidStep ?? undefined,
               fluidStep: occtState.fluidStep ?? undefined,
+              solidMesh: occtState.solidMesh ?? undefined,
               audit: occtState.audit,
             }
           : undefined,
@@ -89,6 +90,7 @@ export function ExportStage({
       occtState.audit,
       occtState.solidStep,
       occtState.fluidStep,
+      occtState.solidMesh,
     ],
   );
 

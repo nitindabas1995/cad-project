@@ -879,6 +879,213 @@ Preserve existing features unless the user asked to change or remove them. Retur
   }
 });
 
+// Multi-Turn Engineering AI Chatbot (CAD Chief / CAE Specialist / Fast GD&T Lookup)
+app.post('/api/engineering-chat', async (req, res) => {
+  try {
+    const { messages, roleMode = 'CAD_CHIEF', context } = req.body as {
+      messages?: Array<{ role: 'user' | 'model'; text: string }>;
+      roleMode?: 'CAD_CHIEF' | 'CAE_SPECIALIST' | 'GDT_FAST';
+      context?: {
+        partNumber?: string;
+        partName?: string;
+        partFamily?: string;
+        material?: string;
+        envelope?: string;
+        activeStage?: string;
+        occtAudit?: {
+          isValid: boolean;
+          faceCount: number;
+          edgeCount: number;
+          volumeCm3: number;
+          massGrams: number;
+          fluidVolumeCm3: number;
+          minEdgeLengthMm: number;
+          sliverFaceCount: number;
+          meshabilityGrade: string;
+        } | null;
+        operatingConditions?: {
+          fluidMedium: string;
+          inletTempK: number;
+          designPressureBar: number;
+          massFlowKgS: number;
+        };
+        feaSummary?: {
+          vonMisesStressMpa: number;
+          factorOfSafety: number;
+          shroudThermalShiftMm: number;
+          hoopStressMpa?: number;
+        };
+        aeroSummary?: {
+          pressureDropBar: number;
+          swirlNumber: number;
+          firstCellHeightUm: number;
+          reynoldsNumber: number;
+          meshCells: number;
+        };
+        featureSummary?: Array<{ label: string; nominal: number; unit: string; status: string }>;
+        cadProgramSummary?: string;
+      };
+    };
+
+    if (!Array.isArray(messages) || messages.length === 0) {
+      res.status(400).json({ error: 'Provide at least one chat message.' });
+      return;
+    }
+
+    const sanitized = messages
+      .filter((m) => m && (m.role === 'user' || m.role === 'model') && typeof m.text === 'string' && m.text.trim().length > 0)
+      .slice(-20);
+
+    if (sanitized.length === 0 || sanitized[sanitized.length - 1].role !== 'user') {
+      res.status(400).json({ error: 'The latest message must be a non-empty user message.' });
+      return;
+    }
+
+    const ai = getGeminiClient();
+    const modelUsed =
+      roleMode === 'GDT_FAST' ? 'gemini-3.1-flash-lite' : 'gemini-4-hydrogen';
+
+    const ctxLines: string[] = [];
+    if (context?.partNumber || context?.partName) {
+      ctxLines.push(
+        `Active Part: ${context.partNumber ?? 'N/A'} — ${context.partName ?? 'Unnamed'} (family: ${context.partFamily ?? 'unknown'}, material: ${context.material ?? 'unknown'}, envelope: ${context.envelope ?? 'NOMINAL'}, stage: ${context.activeStage ?? 'cad'})`,
+      );
+    }
+    if (context?.occtAudit) {
+      const a = context.occtAudit;
+      ctxLines.push(
+        `OpenCASCADE 8.0 Live B-Rep Audit: BRepCheck=${a.isValid ? 'VALID' : 'INVALID'}, Faces=${a.faceCount}, Edges=${a.edgeCount}, SolidVol=${a.volumeCm3} cm³, Mass=${a.massGrams} g, BooleanFluidVol=${a.fluidVolumeCm3} cm³, MinEdge=${a.minEdgeLengthMm} mm, SliverFaces=${a.sliverFaceCount}, Meshability=${a.meshabilityGrade}`,
+      );
+    }
+    if (context?.operatingConditions) {
+      const o = context.operatingConditions;
+      ctxLines.push(
+        `Operating Conditions: Fluid=${o.fluidMedium}, T_inlet=${o.inletTempK} K, P_design=${o.designPressureBar} bar, mdot=${o.massFlowKgS} kg/s`,
+      );
+    }
+    if (context?.feaSummary) {
+      const f = context.feaSummary;
+      ctxLines.push(
+        `1D Pre-Solve Structural/Thermal Screening: VonMises=${f.vonMisesStressMpa.toFixed(1)} MPa, FoS=${f.factorOfSafety.toFixed(2)}x, ThermalShift=${f.shroudThermalShiftMm.toFixed(3)} mm`,
+      );
+    }
+    if (context?.aeroSummary) {
+      const ae = context.aeroSummary;
+      ctxLines.push(
+        `1D Pre-Solve Aero/Mesh Sizing: dP=${ae.pressureDropBar.toFixed(3)} bar, Swirl=${ae.swirlNumber.toFixed(2)}, Re=${ae.reynoldsNumber}, y+ FirstCell=${ae.firstCellHeightUm.toFixed(1)} µm, EstMesh=${ae.meshCells.toLocaleString()} cells`,
+      );
+    }
+    if (context?.cadProgramSummary) {
+      ctxLines.push(`Active CadProgramIR v2.0 Summary: ${context.cadProgramSummary}`);
+    }
+    if (Array.isArray(context?.featureSummary) && context.featureSummary.length > 0) {
+      ctxLines.push(
+        `Key Parametric Features: ${context.featureSummary
+          .slice(0, 8)
+          .map((f) => `${f.label}=${f.nominal}${f.unit} (${f.status})`)
+          .join('; ')}`,
+      );
+    }
+
+    const roleDirective =
+      roleMode === 'CAE_SPECIALIST'
+        ? `You are the HelixCAD Aero CAE / CFD & FEA Pre-Processing Specialist.
+Advise clearly on 1D pre-solve sizing, y+ inflation layers, structural Factor of Safety, thermal growth, and setting up the exported AP242 STEP + Named Selections in external solvers (ANSYS Mechanical/Fluent, COMSOL Multiphysics, LS-DYNA, OpenFOAM, SU2). Always distinguish between HelixCAD's 1D pre-solve screening and true 3D external solver execution.`
+        : roleMode === 'GDT_FAST'
+          ? `You are the HelixCAD Aero Fast GD&T, ASME Y14.5 / ISO 1101 & DFM Reference Assistant.
+Give concise, high-precision, scannable answers with exact formulas, bolt clearance drill tables, tolerance stackup rules, LPBF 45° overhang rules, and datum callout interpretations. Keep replies under 140 words unless detailed math is asked.`
+          : `You are the HelixCAD Aero Chief CAD & OpenCASCADE B-Rep Engineer.
+Audit the active part's B-Rep topology, CadProgramIR v2.0 feature tree, watertightness, mass properties, and manufacturability.
+When recommending a concrete 3D geometry edit that can be executed directly by our OpenCASCADE B-Rep Copilot (such as updating bolt count/size, adding fillets/chamfers, adding cooling fins/blades, adding a side cross-port, or shelling), append ONE final line in this exact format:
+[SUGGESTED_CAD_EDIT: <concise imperative CAD edit instruction>]
+Only include that tag when proposing an actionable 3D CAD modification.`;
+
+    const systemInstruction = `${roleDirective}
+
+Live Workstation Telemetry (ground your technical numbers in this exact data):
+${ctxLines.length > 0 ? ctxLines.join('\n') : 'No active part loaded yet.'}
+
+Formatting rules: Be direct, quantitative, and practical like a senior aerospace propulsion & CAD engineer. Keep responses concise (typically 3-6 crisp bullet points or 2 short paragraphs) with exact numbers and units.`;
+
+    const historyMessages = sanitized.slice(0, -1).map((m) => ({
+      role: m.role,
+      parts: [{ text: m.text }],
+    }));
+    const latestUserMessage = sanitized[sanitized.length - 1].text;
+
+    const candidateModels =
+      roleMode === 'GDT_FAST'
+        ? ['gemini-3.1-flash-lite', 'gemini-4-hydrogen']
+        : ['gemini-4-hydrogen', 'gemini-4-hydrogen', 'gemini-3.1-flash-lite'];
+
+    let responseText = '';
+    let activeModel = modelUsed;
+    let lastErr: unknown = null;
+
+    for (let attempt = 0; attempt < candidateModels.length; attempt++) {
+      activeModel = candidateModels[attempt];
+      try {
+        const chat = ai.chats.create({
+          model: activeModel,
+          history: historyMessages,
+          config: {
+            systemInstruction,
+          },
+        });
+        const response = await chat.sendMessage({
+          message: latestUserMessage,
+        });
+        const txt = (response.text ?? '').trim();
+        if (txt) {
+          responseText = txt;
+          break;
+        }
+        throw new Error('Gemini returned an empty engineering response.');
+      } catch (attemptErr) {
+        lastErr = attemptErr;
+        const msg = attemptErr instanceof Error ? attemptErr.message : String(attemptErr);
+        const isTransient = /503|unavailable|high demand|429|resource_exhausted|overloaded/i.test(msg);
+        if (!isTransient || attempt === candidateModels.length - 1) {
+          throw attemptErr;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 650 * (attempt + 1)));
+      }
+    }
+
+    if (!responseText) {
+      throw lastErr instanceof Error
+        ? lastErr
+        : new Error('Gemini returned an empty engineering response.');
+    }
+
+    let reply = responseText;
+    let suggestedCadEdit: string | undefined;
+    const editMatch = responseText.match(/\[SUGGESTED_CAD_EDIT:\s*([^\]]+)\]/i);
+    if (editMatch) {
+      suggestedCadEdit = editMatch[1].trim();
+      reply = responseText.replace(/\[SUGGESTED_CAD_EDIT:\s*[^\]]+\]/gi, '').trim();
+    }
+
+    res.json({
+      reply,
+      modelUsed: activeModel,
+      ...(suggestedCadEdit ? { suggestedCadEdit } : {}),
+    });
+  } catch (err) {
+    let message =
+      err instanceof Error ? err.message : 'Engineering AI chat request failed.';
+    try {
+      const parsed = JSON.parse(message);
+      if (parsed?.error?.message) {
+        message = String(parsed.error.message);
+      }
+    } catch {
+      // Keep original string if not JSON
+    }
+    res.status(502).json({ error: message });
+  }
+});
+
 async function startServer() {
   const port = Number(process.env.PORT) || 3000;
   const isProd = process.env.NODE_ENV === 'production';

@@ -145,7 +145,33 @@ export function synthesizeCadProgramFromPrompt(
       `Euler tip speed U₂ = π·D₂·N/60 = ${tipSpeed} m/s at 18,000 RPM`,
       `Keyway bore Ø${bore.toFixed(1)} mm + ${lightHoles}× balance holes on Ø${bcd} mm BCD`,
     ];
-    patchSpecFeatures(spec, { flange_od: od, shroud_od: od, shroud_id: Math.max(bore + 6, rHub * 2), hub_od: rHub * 2, hub_bore: bore, axial_length: height, vane_count: blades, vane_exit_angle: twist, vane_thickness: 2.6, bolt_count: Math.max(4, lightHoles) });
+    patchSpecFeatures(
+      spec,
+      {
+        flange_od: od,
+        shroud_od: od,
+        shroud_id: Math.max(bore + 6, rHub * 2),
+        hub_od: rHub * 2,
+        hub_bore: bore,
+        axial_length: height,
+        vane_count: blades,
+        vane_exit_angle: twist,
+        vane_thickness: 2.6,
+        bolt_count: Math.max(4, lightHoles),
+      },
+      {
+        flange_od: `Impeller Backplate OD (Ø${Math.round(od)})`,
+        shroud_od: `Impeller Tip Outer Dia (Ø${Math.round(od)})`,
+        shroud_id: `Blade Root Ring Dia`,
+        hub_od: `Central Hub Boss OD`,
+        hub_bore: `Shaft Keyway Bore Dia (Ø${Math.round(bore)})`,
+        axial_length: `Impeller Hub Axial Height`,
+        vane_count: `Swept Impeller Blade Count`,
+        vane_exit_angle: `Blade Backsweep Twist Angle`,
+        vane_thickness: `Impeller Blade Thickness`,
+        bolt_count: `Backplate Balance Hole Count`,
+      },
+    );
   } else if (/valve|manifold|housing|chamber|body|shell|cross-?port/i.test(lower)) {
     const od = Math.max(36, Math.min(120, extractNumberAfter(lower, /(?:ø|od|outer\s*body|dia(?:meter)?)\s*[:=]?\s*(\d+(?:\.\d+)?)/i, 58)));
     const height = Math.max(32, Math.min(130, extractNumberAfter(lower, /(\d+(?:\.\d+)?)\s*mm\s*(?:height|tall|length)|(?:height|length)\s*[:=]?\s*(\d+(?:\.\d+)?)/i, 64)));
@@ -224,7 +250,31 @@ export function synthesizeCadProgramFromPrompt(
       `Cross-port flow area A_port = π·(${(portDia / 2).toFixed(1)})² = ${(Math.PI * (portDia / 2) ** 2).toFixed(1)} mm²`,
       `Base flange Ø${(rFlange * 2).toFixed(0)} mm with ${bolts}×M6 clearance holes on Ø${bcd} mm BCD`,
     ];
-    patchSpecFeatures(spec, { flange_od: rFlange * 2, shroud_od: od, shroud_id: od - 2 * wall, hub_od: portDia + 4, hub_bore: portDia, axial_length: height, vane_thickness: wall, bolt_count: bolts, vane_count: 6 });
+    patchSpecFeatures(
+      spec,
+      {
+        flange_od: rFlange * 2,
+        shroud_od: od,
+        shroud_id: od - 2 * wall,
+        hub_od: portDia + 4,
+        hub_bore: portDia,
+        axial_length: height,
+        vane_thickness: wall,
+        bolt_count: bolts,
+        vane_count: 6,
+      },
+      {
+        flange_od: `Mounting Base Flange OD (Ø${Math.round(rFlange * 2)})`,
+        shroud_od: `Valve Body Outer Dia (Ø${Math.round(od)})`,
+        shroud_id: `Shelled Internal Chamber ID`,
+        hub_od: `Side Port Boss Envelope`,
+        hub_bore: `X-Axis Cross-Port Bore (Ø${Math.round(portDia)})`,
+        axial_length: `Valve Body Overall Height`,
+        vane_thickness: `Shelled Chamber Wall Thickness`,
+        bolt_count: `Base Flange Mounting Bolts`,
+        vane_count: `External Stiffener Index`,
+      },
+    );
   } else {
     // Default / De Laval Rocket Nozzle or tapered ducted body
     const throatDia = Math.max(10, Math.min(40, extractNumberAfter(lower, /(?:ø|dia)\s*(\d+(?:\.\d+)?)\s*(?:mm\s*)?(?:sonic\s*)?throat|throat\s*(?:ø|dia)?\s*[:=]?\s*(\d+(?:\.\d+)?)/i, 18)));
@@ -330,7 +380,31 @@ export function synthesizeCadProgramFromPrompt(
       `External regenerative cooling: ${fins} radial axial fins (18° twist) around throat & chamber`,
       `Mounting interface: Ø${flangeOd} mm flange with ${bolts} × Ø5.5 mm bolts on Ø${bcd} mm BCD`,
     ];
-    patchSpecFeatures(spec, { flange_od: flangeOd, shroud_od: exitDia + 2 * wall, shroud_id: exitDia, hub_od: throatDia + 2 * wall, hub_bore: throatDia, axial_length: length, vane_thickness: wall, vane_count: Math.max(4, fins), bolt_count: bolts });
+    patchSpecFeatures(
+      spec,
+      {
+        flange_od: flangeOd,
+        shroud_od: exitDia + 2 * wall,
+        shroud_id: exitDia,
+        hub_od: throatDia + 2 * wall,
+        hub_bore: throatDia,
+        axial_length: length,
+        vane_thickness: wall,
+        vane_count: Math.max(4, fins),
+        bolt_count: bolts,
+      },
+      {
+        flange_od: `Inlet Mounting Flange OD (Ø${Math.round(flangeOd)})`,
+        shroud_od: `Nozzle Exit Bell OD`,
+        shroud_id: `Supersonic Exit Plane ID (Ø${exitDia})`,
+        hub_od: `Throat Outer Jacket OD`,
+        hub_bore: `Sonic Throat Bore Dia (Ø${throatDia})`,
+        axial_length: `Overall Nozzle Axial Length`,
+        vane_thickness: `Combustion Chamber Wall Thickness`,
+        vane_count: `External Cooling Fin Count`,
+        bolt_count: `Inlet Flange Bolt Count`,
+      },
+    );
   }
 
   spec.cadProgram = program;
@@ -347,6 +421,7 @@ export function synthesizeCadProgramFromPrompt(
 function patchSpecFeatures(
   spec: ExtractedBlueprintSpec,
   values: Record<string, number>,
+  labels?: Record<string, string>,
 ) {
   for (const [key, val] of Object.entries(values)) {
     if (!Number.isFinite(val) || val <= 0) continue;
@@ -356,6 +431,9 @@ function patchSpecFeatures(
     feat.min = Math.min(feat.min, Math.max(1, Number((val * 0.5).toFixed(1))));
     feat.max = Math.max(feat.max, Number((val * 1.6).toFixed(1)));
     feat.status = 'VERIFIED';
+    if (labels && labels[key]) {
+      feat.label = labels[key];
+    }
   }
 }
 

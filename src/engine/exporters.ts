@@ -11,7 +11,7 @@ import {
   computeStructuralThermalFea,
   runMonteCarloYield,
 } from './structuralDfm';
-import type { OcctBrepAudit } from './occtTypes';
+import type { OcctBrepAudit, OcctTessellatedMesh } from './occtTypes';
 import type {
   AeroThermalReport,
   ConstraintSolverReport,
@@ -418,6 +418,76 @@ export function generateAsciiStl(
   return serializeTrianglesToAsciiStl(mesh, `${spec.partNumber}_${envelope}`);
 }
 
+export function generateOcctAsciiStl(
+  solidMesh: OcctTessellatedMesh,
+  solidName: string,
+): string {
+  const safeName = solidName.replace(/[^A-Za-z0-9_-]/g, '_');
+  const { vertices, normals, triangles } = solidMesh;
+  const lines: string[] = [`solid ${safeName}`];
+
+  for (let i = 0; i + 2 < triangles.length; i += 3) {
+    const i0 = triangles[i] * 3;
+    const i1 = triangles[i + 1] * 3;
+    const i2 = triangles[i + 2] * 3;
+    if (
+      i0 + 2 >= vertices.length ||
+      i1 + 2 >= vertices.length ||
+      i2 + 2 >= vertices.length
+    ) {
+      continue;
+    }
+
+    const ax = vertices[i0];
+    const ay = vertices[i0 + 1];
+    const az = vertices[i0 + 2];
+    const bx = vertices[i1];
+    const by = vertices[i1 + 1];
+    const bz = vertices[i1 + 2];
+    const cx = vertices[i2];
+    const cy = vertices[i2 + 1];
+    const cz = vertices[i2 + 2];
+
+    const ux = bx - ax;
+    const uy = by - ay;
+    const uz = bz - az;
+    const vx = cx - ax;
+    const vy = cy - ay;
+    const vz = cz - az;
+
+    let nx = uy * vz - uz * vy;
+    let ny = uz * vx - ux * vz;
+    let nz = ux * vy - uy * vx;
+    const len = Math.hypot(nx, ny, nz);
+    if (len > 1e-12) {
+      nx /= len;
+      ny /= len;
+      nz /= len;
+    } else if (i0 + 2 < normals.length) {
+      nx = normals[i0];
+      ny = normals[i0 + 1];
+      nz = normals[i0 + 2];
+    } else {
+      nx = 0;
+      ny = 0;
+      nz = 1;
+    }
+
+    lines.push(
+      `  facet normal ${nx.toExponential(5)} ${ny.toExponential(5)} ${nz.toExponential(5)}`,
+      `    outer loop`,
+      `      vertex ${ax.toFixed(5)} ${ay.toFixed(5)} ${az.toFixed(5)}`,
+      `      vertex ${bx.toFixed(5)} ${by.toFixed(5)} ${bz.toFixed(5)}`,
+      `      vertex ${cx.toFixed(5)} ${cy.toFixed(5)} ${cz.toFixed(5)}`,
+      `    endloop`,
+      `  endfacet`,
+    );
+  }
+
+  lines.push(`endsolid ${safeName}`);
+  return `${lines.join('\n')}\n`;
+}
+
 export function generateWavefrontObj(
   spec: ExtractedBlueprintSpec,
   envelope: ToleranceEnvelope = 'NOMINAL',
@@ -740,6 +810,7 @@ export function buildAllEngineeringArtifacts(
   occtData?: {
     solidStep?: string | null;
     fluidStep?: string | null;
+    solidMesh?: OcctTessellatedMesh | null;
     audit?: OcctBrepAudit | null;
   },
 ): GeneratedArtifact[] {
@@ -747,6 +818,7 @@ export function buildAllEngineeringArtifacts(
   const radial = computeRadialAeroProfile(spec, envelope);
   const dfm = computeDfmAudit(spec, 'Z_POS', envelope);
   const monteCarlo = runMonteCarloYield(spec, 1000, 3.0);
+  const hasOcctMesh = Boolean(occtData?.solidMesh && occtData.solidMesh.triangles.length >= 3);
 
   const artifacts: GeneratedArtifact[] = [
     {
@@ -785,10 +857,14 @@ export function buildAllEngineeringArtifacts(
       : []),
     {
       path: `outputs/${spec.partNumber}.stl`,
-      label: 'Full-Assembly Solid Mesh (STL)',
+      label: hasOcctMesh
+        ? 'OpenCASCADE 8.0 Watertight Mesh (STL)'
+        : 'Full-Assembly Solid Mesh (STL)',
       category: 'CAD',
       language: 'stl',
-      content: generateAsciiStl(spec, envelope),
+      content: hasOcctMesh
+        ? generateOcctAsciiStl(occtData!.solidMesh!, `${spec.partNumber}_${envelope}`)
+        : generateAsciiStl(spec, envelope),
     },
     {
       path: `outputs/${spec.partNumber}.obj`,

@@ -1,4 +1,4 @@
-import { Lock } from 'lucide-react';
+import { Bot, Lock } from 'lucide-react';
 import type { PipelineStage } from '../engine/types';
 
 interface TopPipelineBarProps {
@@ -7,6 +7,8 @@ interface TopPipelineBarProps {
   canUnlockCad: boolean;
   unresolvedCount: number;
   metrologyPassed: boolean;
+  isChatOpen: boolean;
+  onToggleChat: () => void;
   onQuickExport: () => void;
 }
 
@@ -24,10 +26,12 @@ export function TopPipelineBar({
   canUnlockCad,
   unresolvedCount,
   metrologyPassed,
+  isChatOpen,
+  onToggleChat,
   onQuickExport,
 }: TopPipelineBarProps) {
   return (
-    <header className="h-14 shrink-0 bg-[#0D111A] border-b border-[#1E2636] px-6 flex items-center justify-between gap-8">
+    <header className="h-14 shrink-0 bg-[#0D111A] border-b border-[#1E2636] px-6 flex items-center justify-between gap-6">
       {/* Zone 1: Single-element brand wordmark */}
       <button
         type="button"
@@ -78,8 +82,23 @@ export function TopPipelineBar({
         })}
       </nav>
 
-      {/* Zone 3: Single primary action */}
-      <div className="shrink-0">
+      {/* Zone 3: AI Engineer Chat + Primary Action */}
+      <div className="shrink-0 flex items-center gap-2">
+        <button
+          type="button"
+          data-testid="toggle-ai-chat"
+          aria-expanded={isChatOpen}
+          onClick={onToggleChat}
+          className={`px-3 py-2 text-xs font-semibold rounded-md inline-flex items-center gap-1.5 border transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 ${
+            isChatOpen
+              ? 'bg-cyan-500/20 text-cyan-300 border-cyan-500/50'
+              : 'bg-[#141C2B] text-[#CBD5E1] border-[#26334D] hover:bg-[#1B263B] hover:text-cyan-300'
+          }`}
+        >
+          <Bot className="w-3.5 h-3.5 text-cyan-400 shrink-0" aria-hidden="true" />
+          <span>AI Engineer</span>
+        </button>
+
         {!canUnlockCad ? (
           <button
             type="button"

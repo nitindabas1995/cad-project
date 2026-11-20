@@ -34,6 +34,7 @@ import type { FieldColormapMode } from './components/CadViewport3D';
 import { MetrologyStage } from './components/MetrologyStage';
 import { FluidMeshStage } from './components/FluidMeshStage';
 import { ExportStage } from './components/ExportStage';
+import { EngineeringChatDrawer } from './components/EngineeringChatDrawer';
 
 function createInitialSpec(): {
   spec: ExtractedBlueprintSpec;
@@ -134,6 +135,7 @@ export default function App() {
     loadSavedProjects(),
   );
   const [cadEditHistory, setCadEditHistory] = useState<ExtractedBlueprintSpec[]>([]);
+  const [chatOpen, setChatOpen] = useState(false);
   const occtAbortRef = useRef<AbortController | null>(null);
   const lastOcctKeyRef = useRef<string>('');
 
@@ -406,6 +408,8 @@ export default function App() {
         canUnlockCad={constraints.canUnlockCad}
         unresolvedCount={constraints.unresolvedAmbiguities + constraints.unresolvedConflicts}
         metrologyPassed={metrologyReport.overallPass}
+        isChatOpen={chatOpen}
+        onToggleChat={() => setChatOpen((prev) => !prev)}
         onQuickExport={() => setActiveStage('export')}
       />
 
@@ -492,6 +496,17 @@ export default function App() {
           onRequestOcctStep={handleEnsureOcctStep}
         />
       )}
+
+      <EngineeringChatDrawer
+        isOpen={chatOpen}
+        onClose={() => setChatOpen(false)}
+        spec={spec}
+        envelope={envelope}
+        activeStage={activeStage}
+        occtState={occtState}
+        aeroReport={aeroReport}
+        onApplyConversationalEdit={handleApplyConversationalEdit}
+      />
     </div>
   );
 }
