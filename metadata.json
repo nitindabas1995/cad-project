@@ -1,0 +1,6 @@
+{
+  "name": "HelixCAD Aero",
+  "description": "Deterministic 2D-to-3D parametric CAD reconstruction, GD&T metrology audit, and aero-thermal fluid mesh workbench.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

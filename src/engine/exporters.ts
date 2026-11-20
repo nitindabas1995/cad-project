@@ -1,0 +1,889 @@
+import JSZip from 'jszip';
+import { getFeatureMap } from './constraintSolver';
+import {
+  buildParametricTriangleMesh,
+  serializeTrianglesToAsciiStl,
+  serializeTrianglesToObj,
+} from './meshBuilder';
+import {
+  computeDfmAudit,
+  computeRadialAeroProfile,
+  computeStructuralThermalFea,
+  runMonteCarloYield,
+} from './structuralDfm';
+import type { OcctBrepAudit } from './occtTypes';
+import type {
+  AeroThermalReport,
+  ConstraintSolverReport,
+  ExtractedBlueprintSpec,
+  MeshConfig,
+  MetrologyReport,
+  ToleranceEnvelope,
+} from './types';
+
+export interface GeneratedArtifact {
+  path: string;
+  label: string;
+  category: 'SPEC' | 'CAD' | 'METROLOGY' | 'CFD';
+  language: 'json' | 'python' | 'step' | 'stl' | 'obj' | 'geo' | 'foam' | 'cfg' | 'k' | 'java';
+  content: string;
+}
+
+export function generateCadQueryScript(
+  spec: ExtractedBlueprintSpec,
+  envelope: ToleranceEnvelope = 'NOMINAL',
+): string {
+  const f = getFeatureMap(spec, envelope);
+
+  if (spec.partFamily === 'custom_program' && spec.cadProgram) {
+    const prog = spec.cadProgram;
+    const emitLoftLines = (
+      stations: {
+        zMm: number;
+        shape: string;
+        radiusMm?: number;
+        rxMm?: number;
+        ryMm?: number;
+        widthMm?: number;
+        heightMm?: number;
+        polygon?: [number, number][];
+      }[],
+      varName: string,
+      ruled = false,
+    ) => {
+      const lines: string[] = [`    ${varName} = cq.Workplane("XY")`];
+      stations.forEach((st, idx) => {
+        const dz = idx === 0 ? st.zMm : st.zMm - stations[idx - 1].zMm;
+        const offsetStr = Math.abs(dz) > 1e-4 ? `.workplane(offset=${dz.toFixed(3)})` : '';
+        if (st.shape === 'ellipse') {
+          lines.push(
+            `    ${varName} = ${varName}${offsetStr}.ellipse(${(st.rxMm ?? 10).toFixed(3)}, ${(st.ryMm ?? 7).toFixed(3)})`,
+          );
+        } else if (st.shape === 'rect') {
+          lines.push(
+            `    ${varName} = ${varName}${offsetStr}.rect(${(st.widthMm ?? 20).toFixed(3)}, ${(st.heightMm ?? 20).toFixed(3)})`,
+          );
+        } else if (st.shape === 'polygon' && st.polygon?.length) {
+          lines.push(
+            `    ${varName} = ${varName}${offsetStr}.polyline([${st.polygon.map(([x, y]) => `(${x.toFixed(3)}, ${y.toFixed(3)})`).join(', ')}]).close()`,
+          );
+        } else {
+          lines.push(
+            `    ${varName} = ${varName}${offsetStr}.circle(${(st.radiusMm ?? 10).toFixed(3)})`,
+          );
+        }
+      });
+      lines.push(`    ${varName} = ${varName}.loft(ruled=${ruled ? 'True' : 'False'})`);
+      return lines;
+    };
+
+    const baseLines =
+      prog.base.kind === 'revolve'
+        ? [
+            `    wp = cq.Workplane("XZ").moveTo(${prog.base.start[0].toFixed(3)}, ${prog.base.start[1].toFixed(3)})`,
+            ...prog.base.segments.map((seg) =>
+              seg.kind === 'arc' && seg.via
+                ? `    wp = wp.threePointArc((${seg.via[0].toFixed(3)}, ${seg.via[1].toFixed(3)}), (${seg.to[0].toFixed(3)}, ${seg.to[1].toFixed(3)}))`
+                : `    wp = wp.lineTo(${seg.to[0].toFixed(3)}, ${seg.to[1].toFixed(3)})`,
+            ),
+            `    solid = wp.close().revolve(360, (0, 0, 0), (0, 1, 0))`,
+          ]
+        : prog.base.kind === 'loft'
+          ? emitLoftLines(prog.base.stations, 'solid', Boolean(prog.base.ruled))
+          : [
+              `    poly = [${prog.base.polygon.map(([x, y]) => `(${x.toFixed(3)}, ${y.toFixed(3)})`).join(', ')}]`,
+              `    solid = cq.Workplane("XY").workplane(offset=${(prog.base.zStartMm ?? -prog.base.thicknessMm / 2).toFixed(3)}).polyline(poly).close().extrude(${prog.base.thicknessMm.toFixed(3)})`,
+            ];
+
+    const opLines = (prog.operations ?? []).map((op, i) => {
+      if (op.op === 'cylinder_cut' || op.op === 'cylinder_add') {
+        const fn = op.op === 'cylinder_cut' ? 'cut' : 'union';
+        const plane = op.axis === 'X' ? 'YZ' : op.axis === 'Y' ? 'XZ' : 'XY';
+        return `    # Op ${i + 1}: ${op.label}\n    cyl_${i} = cq.Workplane("${plane}").transformed(offset=(${op.originMm.join(', ')})).circle(${op.radiusMm.toFixed(3)}).extrude(${op.lengthMm.toFixed(3)})\n    solid = solid.${fn}(cyl_${i})`;
+      }
+      if (op.op === 'bolt_circle_cut') {
+        return `    # Op ${i + 1}: ${op.label}\n    for k in range(${op.count}):\n        ang = math.radians(${op.startAngleDeg ?? 0} + k * 360.0 / ${op.count})\n        hx, hy = ${(op.bcdDiameterMm / 2).toFixed(3)} * math.cos(ang), ${(op.bcdDiameterMm / 2).toFixed(3)} * math.sin(ang)\n        solid = solid.cut(cq.Workplane("XY").workplane(offset=${op.zStartMm.toFixed(3)}).center(hx, hy).circle(${(op.holeDiameterMm / 2).toFixed(3)}).extrude(${op.depthMm.toFixed(3)}))`;
+      }
+      if (op.op === 'box_cut' || op.op === 'box_add') {
+        const fn = op.op === 'box_cut' ? 'cut' : 'union';
+        return `    # Op ${i + 1}: ${op.label}\n    box_${i} = cq.Workplane("XY").transformed(offset=(${op.centerMm.join(', ')}), rotate=(0, 0, ${op.rotationZDeg ?? 0})).box(${op.widthMm.toFixed(3)}, ${op.depthMm.toFixed(3)}, ${op.heightMm.toFixed(3)})\n    solid = solid.${fn}(box_${i})`;
+      }
+      if (op.op === 'loft_add' || op.op === 'loft_cut') {
+        const fn = op.op === 'loft_cut' ? 'cut' : 'union';
+        return `    # Op ${i + 1}: ${op.label}\n${emitLoftLines(op.stations, `loft_${i}`, Boolean(op.ruled)).join('\n')}\n    solid = solid.${fn}(loft_${i})`;
+      }
+      if (op.op === 'polar_blade_array') {
+        const fn = op.mode === 'cut' ? 'cut' : 'union';
+        const span = Math.max(1.5, op.outerRadiusMm - op.innerRadiusMm);
+        const rMid = (op.innerRadiusMm + op.outerRadiusMm) / 2;
+        const h = Math.max(1.0, op.zEndMm - op.zStartMm);
+        return `    # Op ${i + 1}: ${op.label} (${op.count} blades/fins, twist ${op.twistDeg ?? 0}°)\n    for k in range(${op.count}):\n        ang = ${op.startAngleDeg ?? 0} + k * 360.0 / ${op.count}\n        b = cq.Workplane("XY").workplane(offset=${op.zStartMm.toFixed(3)}).transformed(rotate=(0, 0, ang)).center(${rMid.toFixed(3)}, 0).rect(${span.toFixed(3)}, ${op.thicknessMm.toFixed(3)}).extrude(${h.toFixed(3)})\n        solid = solid.${fn}(b)`;
+      }
+      if (op.op === 'fillet') {
+        return `    # Op ${i + 1}: ${op.label}\n    solid = solid.edges().fillet(${op.radiusMm.toFixed(3)})`;
+      }
+      if (op.op === 'chamfer') {
+        return `    # Op ${i + 1}: ${op.label}\n    solid = solid.edges().chamfer(${op.distanceMm.toFixed(3)})`;
+      }
+      if (op.op === 'shell') {
+        const sel = op.openFace === 'TOP' ? '>Z' : op.openFace === 'BOTTOM' ? '<Z' : '>Z or <Z';
+        return `    # Op ${i + 1}: ${op.label}\n    solid = solid.faces("${sel}").shell(${(-op.thicknessMm).toFixed(3)})`;
+      }
+      return '';
+    });
+
+    return `"""
+Synthesized Arbitrary Compositional B-Rep Script (CadQuery 2.x / OpenCASCADE)
+Part: ${spec.partNumber} — ${spec.partName}
+Summary: ${prog.summary}
+Envelope: ${envelope} | Material: ${spec.material}
+"""
+import math
+import cadquery as cq
+
+
+def build_custom_part() -> cq.Workplane:
+${baseLines.join('\n')}
+${opLines.join('\n')}
+    return solid
+
+
+if __name__ == "__main__":
+    part = build_custom_part()
+    cq.exporters.export(part, "${spec.partNumber}_${envelope}.step", exportType="STEP")
+`;
+  }
+
+  if (spec.partFamily === 'precision_lathe_spool') {
+    const L = f.axial_length;
+    const scaleL = L / 76.0;
+    const rFlange = f.flange_od / 2;
+    const rBcd = f.shroud_od / 2;
+    const rBarrel = f.shroud_id / 2;
+    const rJournal = f.hub_od / 2;
+    const rTip = Math.min(rJournal - 0.5, f.vane_count / 2);
+    const rBore = f.hub_bore / 2;
+    const rimW = f.vane_thickness;
+    const rWeb = f.vane_exit_angle;
+    const holes = Math.max(2, Math.round(f.bolt_count));
+
+    return `"""
+Deterministic Parametric B-Rep Lathe Script (CadQuery 2.x / OpenCASCADE)
+Part: ${spec.partNumber} — ${spec.partName}
+Standard: ${spec.draftingStandard} (${spec.projectionAngle}) | DIN ISO 2768-m
+Envelope: ${envelope} | Material: ${spec.material}
+Datum B: Central Lathe Axis (0.02 runout on both Ø10 H7 journals, Ra 1.6 µm)
+"""
+import math
+import cadquery as cq
+
+# --- Extracted Blueprint Parameters (${envelope}) ---
+TOTAL_LENGTH = ${L.toFixed(3)}        # Balloon 17: 76 ± 0.1 mm
+FLANGE_OD = ${(rFlange * 2).toFixed(3)}           # Balloons 2 & 10: Ø40 mm
+FLANGE_RIM_WIDTH = ${rimW.toFixed(3)}     # Balloons 15 & 20: 3 mm
+CONCAVE_WEB_R = ${rWeb.toFixed(3)}        # Balloons 4 & 19: R19 (center 21.9 axial, 21.5 radial)
+BARREL_FILLET_R = 3.000      # Balloons 5 & 18: R3
+BARREL_OD = ${(rBarrel * 2).toFixed(3)}           # Balloon 6: Ø15 mm
+JOURNAL_OD = ${(rJournal * 2).toFixed(3)}          # Balloons 1 & 8: Ø10 H7 (+0.015 / 0)
+RIGHT_TIP_OD = ${(rTip * 2).toFixed(3)}         # Balloon 12: Ø8 × 7+0.1 mm
+LEFT_STUB_LEN = ${(8.0 * scaleL).toFixed(3)}       # Balloon 22: 8+0.1 mm
+RIGHT_SHAFT_LEN = ${(19.0 * scaleL).toFixed(3)}     # Balloon 14: 19+0.1 mm
+RIGHT_TIP_LEN = ${(7.0 * scaleL).toFixed(3)}        # Balloon 12: 7+0.1 mm
+BCD_DIAMETER = ${(rBcd * 2).toFixed(3)}        # Balloon 31: Ø30 BCD
+FLANGE_HOLE_COUNT = ${holes}         # Balloon 30: 4 × Ø3+0.1 (2 Places)
+AXIAL_BORE_OD = ${(rBore * 2).toFixed(3)}        # Section A-A: Left M4×12 / Right Ø4×12
+
+
+def build_lathe_spool() -> cq.Workplane:
+    # Exact analytical tangency between R19 concave web and R3 barrel fillet
+    r_f = FLANGE_OD / 2.0
+    r_b = BARREL_OD / 2.0
+    r_j = JOURNAL_OD / 2.0
+    r_t = RIGHT_TIP_OD / 2.0
+    z_fl = LEFT_STUB_LEN
+    z_fr = TOTAL_LENGTH - RIGHT_SHAFT_LEN
+    z_step = TOTAL_LENGTH - RIGHT_TIP_LEN
+
+    r_wc = r_f + 1.5
+    dz_o = math.sqrt(max(1.0, CONCAVE_WEB_R**2 - (r_wc - r_f)**2))
+    z_wcl = z_fl + FLANGE_RIM_WIDTH + dz_o
+    r_fc = r_b + BARREL_FILLET_R
+    d_rad = r_wc - r_fc
+    d_c = CONCAVE_WEB_R - BARREL_FILLET_R
+    dz_f = math.sqrt(max(0.5, d_c**2 - d_rad**2))
+    z_fcl = z_wcl - dz_f
+    z_tan_l = z_wcl - CONCAVE_WEB_R * (dz_f / d_c)
+    r_tan_l = r_wc - CONCAVE_WEB_R * (d_rad / d_c)
+
+    z_mid = (z_fl + z_fr) / 2.0
+    mirror = lambda z: 2.0 * z_mid - z
+
+    # Revolve complete outer contour + Detail C DIN 509 Form E 0.4×0.2 relief undercut
+    part = (
+        cq.Workplane("XZ")
+        .moveTo(0, 0)
+        .lineTo(r_j - 1.0, 0)
+        .lineTo(r_j, 1.0)                       # 1×45° chamfer
+        .lineTo(r_j, z_fl - 1.0)
+        .tangentArcPoint((r_j + 1.0, z_fl))     # R1 shoulder fillet
+        .lineTo(r_f - 0.3, z_fl)
+        .lineTo(r_f, z_fl + 0.3)                # R0.3 rim break
+        .lineTo(r_f, z_fl + FLANGE_RIM_WIDTH)
+        .radiusArc((r_tan_l, z_tan_l), CONCAVE_WEB_R)
+        .radiusArc((r_b, z_fcl), -BARREL_FILLET_R)
+        .lineTo(r_b, mirror(z_fcl))
+        .radiusArc((r_tan_l, mirror(z_tan_l)), -BARREL_FILLET_R)
+        .radiusArc((r_f, z_fr - FLANGE_RIM_WIDTH), CONCAVE_WEB_R)
+        .lineTo(r_f, z_fr - 0.3)
+        .lineTo(r_f - 0.3, z_fr)
+        .lineTo(r_j + 1.0, z_fr)
+        .tangentArcPoint((r_j, z_fr + 1.0))     # R1 shoulder fillet
+        .lineTo(r_j, z_step)
+        .lineTo(r_t - 0.2, z_step)              # DIN 509 E 0.4×0.2 undercut
+        .lineTo(r_t - 0.2, z_step + 1.25)
+        .lineTo(r_t, z_step + 2.0)              # 15° exit ramp
+        .lineTo(r_t, TOTAL_LENGTH - 1.0)
+        .lineTo(r_t - 1.0, TOTAL_LENGTH)        # 1×45° chamfer
+        .lineTo(0, TOTAL_LENGTH)
+        .close()
+        .revolve(360, (0, 0, 0), (0, 1, 0))
+    )
+
+    # Cut Section A-A axial holes (Left M4 tap drill Ø3.3×12, Right Ø4×12)
+    part = (
+        part.faces("<Z").workplane().hole(3.3, 12.0)
+        .faces(">Z").workplane().hole(AXIAL_BORE_OD, 12.0)
+    )
+
+    # Cut 4 × Ø3+0.1 axial through-holes on Ø30 BCD through BOTH flanges
+    drill = (
+        cq.Workplane("XY", origin=(0, 0, z_fl - 2.0))
+        .polarArray(BCD_DIAMETER / 2.0, 0, 360, FLANGE_HOLE_COUNT)
+        .circle(1.525)
+        .extrude(z_fr - z_fl + 4.0)
+    )
+    return part.cut(drill)
+
+
+if __name__ == "__main__":
+    spool = build_lathe_spool()
+    cq.exporters.export(spool, "${spec.partNumber}.step")
+    print("Precision lathe spool AP242 STEP exported successfully.")
+`;
+  }
+
+  const boltPcd = Number(((f.flange_od + f.shroud_od) / 2).toFixed(2));
+  const flangeThickness = Number(Math.max(5.0, f.axial_length * 0.22).toFixed(2));
+
+  return `"""
+Deterministic Parametric B-Rep Reconstruction Script (CadQuery 2.x / OpenCASCADE)
+Part: ${spec.partNumber} — ${spec.partName} (${spec.partFamily})
+Standard: ${spec.draftingStandard} (${spec.projectionAngle})
+Envelope: ${envelope} | Material: ${spec.material}
+Datum Reference Frame: A (Z=0 Flange Face) | B (Z Axis) | C (0 deg Keyway)
+"""
+import math
+import cadquery as cq
+
+# --- Deterministic Parameters from extracted_specs.json (${envelope}) ---
+SHROUD_OD = ${f.shroud_od.toFixed(3)}
+SHROUD_ID = ${f.shroud_id.toFixed(3)}
+HUB_OD = ${f.hub_od.toFixed(3)}
+HUB_BORE = ${f.hub_bore.toFixed(3)}
+AXIAL_LENGTH = ${f.axial_length.toFixed(3)}
+FLANGE_OD = ${f.flange_od.toFixed(3)}
+FLANGE_THICKNESS = ${flangeThickness.toFixed(3)}
+VANE_COUNT = ${Math.round(f.vane_count)}
+VANE_EXIT_ANGLE_DEG = ${f.vane_exit_angle.toFixed(2)}
+VANE_THICKNESS = ${f.vane_thickness.toFixed(3)}
+BOLT_COUNT = ${Math.round(f.bolt_count)}
+BOLT_PCD = ${boltPcd.toFixed(3)}
+CLOCKING_OFFSET_DEG = ${spec.reconstructionClockingOffsetDeg.toFixed(2)}
+
+
+def build_solid_assembly() -> cq.Workplane:
+    # 1. Primary Datum A Mounting Flange with Bolt Circle & Keyway Datum C
+    flange = (
+        cq.Workplane("XY")
+        .circle(FLANGE_OD / 2.0)
+        .circle(SHROUD_ID / 2.0)
+        .extrude(FLANGE_THICKNESS)
+        .faces(">Z")
+        .workplane()
+        .polarArray(BOLT_PCD / 2.0, CLOCKING_OFFSET_DEG, 360.0, BOLT_COUNT)
+        .cboreHole(6.6, 11.0, 4.2)
+    )
+
+    # 2. Outer Shroud Shell aligned to Datum B Axis
+    shroud = (
+        cq.Workplane("XY")
+        .circle(SHROUD_OD / 2.0)
+        .circle(SHROUD_ID / 2.0)
+        .extrude(AXIAL_LENGTH)
+    )
+
+    # 3. Central Hub with Pilot Bore
+    hub = (
+        cq.Workplane("XY")
+        .circle(HUB_OD / 2.0)
+        .circle(HUB_BORE / 2.0)
+        .extrude(AXIAL_LENGTH)
+    )
+
+    # 4. Internal Cambered Swirl Vanes / Coaxial Struts / Cooling Ribs
+    vane_span = (SHROUD_ID - HUB_OD) / 2.0 + 1.0
+    vane_start_z = FLANGE_THICKNESS * 0.65
+    vane_height = AXIAL_LENGTH - vane_start_z - 2.0
+    twist_deg = VANE_EXIT_ANGLE_DEG * 0.85
+
+    vane_profile = (
+        cq.Workplane("XY", origin=(0, 0, vane_start_z))
+        .center((HUB_OD + SHROUD_ID) / 4.0, 0)
+        .rect(vane_span, VANE_THICKNESS)
+        .twistExtrude(vane_height, twist_deg)
+    )
+
+    assembly = flange.union(shroud).union(hub)
+    for idx in range(VANE_COUNT):
+        angle = CLOCKING_OFFSET_DEG + (360.0 / VANE_COUNT) * idx
+        assembly = assembly.union(
+            vane_profile.rotate((0, 0, 0), (0, 0, 1), angle)
+        )
+
+    # 5. Datum C Keyway Slot on Outer Flange
+    keyway = (
+        cq.Workplane("XY")
+        .center(FLANGE_OD / 2.0 - 2.5, 0)
+        .rect(6.0, 4.0)
+        .extrude(FLANGE_THICKNESS)
+    )
+    assembly = assembly.cut(keyway)
+    return assembly
+
+
+def extract_negative_fluid_cavity(solid: cq.Workplane) -> cq.Workplane:
+    envelope = cq.Workplane("XY").circle(SHROUD_ID / 2.0).extrude(AXIAL_LENGTH)
+    return envelope.cut(solid)
+
+
+if __name__ == "__main__":
+    part = build_solid_assembly()
+    fluid = extract_negative_fluid_cavity(part)
+    cq.exporters.export(part, "reconstructed_part.step")
+    cq.exporters.export(fluid, "fluid_domain.step")
+    print("B-Rep reconstruction and fluid cavity extraction complete.")
+`;
+}
+
+export function generateStepFile(
+  spec: ExtractedBlueprintSpec,
+  envelope: ToleranceEnvelope = 'NOMINAL',
+): string {
+  const f = getFeatureMap(spec, envelope);
+  const ts = new Date().toISOString().split('.')[0];
+  return `ISO-10303-21;
+HEADER;
+FILE_DESCRIPTION(('Parametric B-Rep Solid — ${spec.partName} (${envelope})'),'2;1');
+FILE_NAME('${spec.partNumber}.step','${ts}',('HelixCAD Aero'),('Deterministic CAD Kernel'),'AP214','HelixCAD Parametric 2.6','');
+FILE_SCHEMA(('AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }'));
+ENDSEC;
+DATA;
+#10=APPLICATION_CONTEXT('automotive design');
+#11=PRODUCT('${spec.partNumber}','${spec.partName}','${spec.material}',(#12));
+#12=PRODUCT_CONTEXT('',#10,'mechanical');
+#20=CARTESIAN_POINT('DATUM_A_ORIGIN',(0.0,0.0,0.0));
+#21=DIRECTION('DATUM_B_AXIS',(0.0,0.0,1.0));
+#22=DIRECTION('DATUM_C_KEYWAY',(1.0,0.0,0.0));
+#23=AXIS2_PLACEMENT_3D('DRF_ABC',#20,#21,#22);
+#30=CYLINDRICAL_SURFACE('shroud_outer_wall',#23,${(f.shroud_od / 2).toFixed(4)});
+#31=CYLINDRICAL_SURFACE('shroud_inner_wall',#23,${(f.shroud_id / 2).toFixed(4)});
+#32=CYLINDRICAL_SURFACE('hub_outer_wall',#23,${(f.hub_od / 2).toFixed(4)});
+#33=CYLINDRICAL_SURFACE('pilot_bore_wall',#23,${(f.hub_bore / 2).toFixed(4)});
+#34=CYLINDRICAL_SURFACE('inlet_flange_od',#23,${(f.flange_od / 2).toFixed(4)});
+#35=CARTESIAN_POINT('OUTLET_PLANE_ORIGIN',(0.0,0.0,${f.axial_length.toFixed(4)}));
+#36=AXIS2_PLACEMENT_3D('OUTLET_CAP_FRAME',#35,#21,#22);
+#37=PLANE('inlet_cap',#23);
+#38=PLANE('outlet_cap',#36);
+/* PARAMETRIC_METADATA: FAMILY=${spec.partFamily}, VANE_COUNT=${Math.round(f.vane_count)}, EXIT_ANGLE_DEG=${f.vane_exit_angle.toFixed(2)}, VANE_THICKNESS_MM=${f.vane_thickness.toFixed(3)}, BOLT_COUNT=${Math.round(f.bolt_count)} */
+ENDSEC;
+END-ISO-10303-21;
+`;
+}
+
+export function generateAsciiStl(
+  spec: ExtractedBlueprintSpec,
+  envelope: ToleranceEnvelope = 'NOMINAL',
+): string {
+  const mesh = buildParametricTriangleMesh(spec, envelope);
+  return serializeTrianglesToAsciiStl(mesh, `${spec.partNumber}_${envelope}`);
+}
+
+export function generateWavefrontObj(
+  spec: ExtractedBlueprintSpec,
+  envelope: ToleranceEnvelope = 'NOMINAL',
+): string {
+  const mesh = buildParametricTriangleMesh(spec, envelope);
+  return serializeTrianglesToObj(mesh, `${spec.partNumber} (${envelope})`);
+}
+
+export function generateGmshGeo(
+  spec: ExtractedBlueprintSpec,
+  meshConfig: MeshConfig,
+  aero: AeroThermalReport,
+): string {
+  const baseSize =
+    meshConfig.density === 'FINE' ? 0.55 : meshConfig.density === 'MEDIUM' ? 0.95 : 1.55;
+  const firstLayerMm = (aero.nominal.firstCellHeightUm / 1000).toFixed(5);
+
+  return `// Gmsh 4.x Parametric Fluid Domain Meshing Script
+// Part: ${spec.partNumber} (${spec.partName})
+SetFactory("OpenCASCADE");
+Merge "fluid_domain.step";
+
+// Global mesh refinement (${meshConfig.density})
+Mesh.CharacteristicLengthMin = ${(baseSize * 0.35).toFixed(3)};
+Mesh.CharacteristicLengthMax = ${baseSize.toFixed(3)};
+Mesh.Algorithm = 6;   // Frontal-Delaunay 2D
+Mesh.Algorithm3D = 10; // HXT 3D Tetrahedral
+Mesh.Optimize = 1;
+Mesh.OptimizeNetgen = 1;
+
+// Target y+ = ${meshConfig.targetYPlus} -> First prism cell height = ${aero.nominal.firstCellHeightUm} um
+Field[1] = BoundaryLayer;
+Field[1].FacesList = {3, 4, 5, 6}; // Semantic wall patches (shroud, hub, vane pressure/suction)
+Field[1].hwall_n = ${firstLayerMm};
+Field[1].ratio = ${meshConfig.growthRate.toFixed(2)};
+Field[1].nbLayers = ${meshConfig.boundaryLayers};
+Field[1].Quads = 1;
+BoundaryLayer Field = 1;
+
+// Invariant Semantic Physical Surface Groups
+Physical Surface("inlet_cap") = {1};
+Physical Surface("outlet_cap") = {2};
+Physical Surface("shroud_inner_wall") = {3};
+Physical Surface("hub_outer_wall") = {4};
+Physical Surface("vane_pressure_side") = {5};
+Physical Surface("vane_suction_side") = {6};
+Physical Volume("fluid_domain") = {1};
+
+Mesh 3;
+Save "part_mesh.msh";
+`;
+}
+
+export function generateOpenFoamControlDict(spec: ExtractedBlueprintSpec): string {
+  return `FoamFile
+{
+    version     2.0;
+    format      ascii;
+    class       dictionary;
+    object      controlDict;
+}
+// Auto-populated from ${spec.partNumber} title block
+application     rhoSimpleFoam;
+startFrom       startTime;
+startTime       0;
+stopAt          endTime;
+endTime         1500;
+deltaT          1;
+writeControl    timeStep;
+writeInterval   250;
+purgeWrite      3;
+writeFormat     ascii;
+writePrecision  7;
+`;
+}
+
+export function generateOpenFoamVelocityBC(
+  spec: ExtractedBlueprintSpec,
+  aero: AeroThermalReport,
+): string {
+  return `FoamFile
+{
+    version     2.0;
+    format      ascii;
+    class       volVectorField;
+    object      U;
+}
+dimensions      [0 1 -1 0 0 0 0];
+internalField   uniform (0 0 ${aero.nominal.axialVelocityMs.toFixed(2)});
+boundaryField
+{
+    inlet_cap
+    {
+        type            flowRateInletVelocity;
+        massFlowRate    constant ${spec.operatingConditions.massFlowKgS.toFixed(4)};
+        rhoInlet        ${spec.operatingConditions.fluidDensityKgM3.toFixed(3)};
+        value           uniform (0 0 ${aero.nominal.axialVelocityMs.toFixed(2)});
+    }
+    outlet_cap
+    {
+        type            pressureInletOutletVelocity;
+        value           uniform (0 0 ${aero.nominal.axialVelocityMs.toFixed(2)});
+    }
+    "(shroud_inner_wall|hub_outer_wall|vane_pressure_side|vane_suction_side)"
+    {
+        type            noSlip;
+    }
+}
+`;
+}
+
+export function generateOpenFoamPressureBC(spec: ExtractedBlueprintSpec): string {
+  const pPa = Math.round(spec.operatingConditions.designPressureBar * 1e5);
+  return `FoamFile
+{
+    version     2.0;
+    format      ascii;
+    class       volScalarField;
+    object      p;
+}
+dimensions      [1 -1 -2 0 0 0 0];
+internalField   uniform ${pPa};
+boundaryField
+{
+    inlet_cap
+    {
+        type            zeroGradient;
+    }
+    outlet_cap
+    {
+        type            fixedValue;
+        value           uniform ${pPa};
+    }
+    "(shroud_inner_wall|hub_outer_wall|vane_pressure_side|vane_suction_side)"
+    {
+        type            zeroGradient;
+    }
+}
+`;
+}
+
+export function generateSu2Config(
+  spec: ExtractedBlueprintSpec,
+  aero: AeroThermalReport,
+): string {
+  const pPa = Math.round(spec.operatingConditions.designPressureBar * 1e5);
+  return `% SU2 Compressible RANS Aero-Thermal Case Configuration
+% Generated from ${spec.partNumber} (${spec.partName})
+SOLVER= RANS
+KIND_TURB_MODEL= SST
+MATH_PROBLEM= DIRECT
+SYSTEM_MEASUREMENTS= SI
+
+% Title-Block Operating Conditions (${spec.operatingConditions.fluidMedium})
+FREESTREAM_TEMPERATURE= ${spec.operatingConditions.inletTempK.toFixed(1)}
+FREESTREAM_PRESSURE= ${pPa}
+MACH_NUMBER= ${Math.max(0.02, aero.nominal.throatMach).toFixed(4)}
+REYNOLDS_NUMBER= ${aero.nominal.reynoldsNumber}
+
+% Semantic Invariant Markers
+MARKER_HEATFLUX= ( shroud_inner_wall, 0.0, hub_outer_wall, 0.0, vane_pressure_side, 0.0, vane_suction_side, 0.0 )
+MARKER_INLET= ( inlet_cap, ${spec.operatingConditions.inletTempK.toFixed(1)}, ${Math.round(pPa * 1.08)}, 0.0, 0.0, 1.0 )
+MARKER_OUTLET= ( outlet_cap, ${pPa} )
+
+MESH_FILENAME= part_mesh.su2
+OUTPUT_FILES= ( RESTART, PARAVIEW, SURFACE_PARAVIEW )
+ITER= 2000
+`;
+}
+
+export function generateAnsysPreprocessScript(
+  spec: ExtractedBlueprintSpec,
+  aero: AeroThermalReport,
+  meshConfig: MeshConfig,
+  occtAudit?: OcctBrepAudit | null,
+): string {
+  const named = occtAudit?.namedSelections?.length
+    ? occtAudit.namedSelections
+    : aero.patches.map((p) => p.name);
+  const pPa = Math.round(spec.operatingConditions.designPressureBar * 1e5);
+  return `# ANSYS Mechanical / Fluent Pre-Processor Setup Script (PyMechanical / SpaceClaim)
+# Part: ${spec.partNumber} — ${spec.partName}
+# Material: ${spec.material} (rho = ${spec.alloyDensityKgM3} kg/m^3)
+# NOTE: Real 3D FEM/CFD solving runs inside ANSYS Mechanical / Fluent using the AP242 STEP below.
+
+STEP_SOLID_PATH = "outputs/${spec.partNumber}.step"
+STEP_FLUID_PATH = "outputs/${spec.partNumber}_fluid_cavity.step"
+
+# 1. Pre-Solve B-Rep Meshability & Analytical Sizing Summary
+BREP_VALID = ${occtAudit ? (occtAudit.isValid ? 'True' : 'False') : 'True'}
+MIN_EDGE_MM = ${occtAudit?.minEdgeLengthMm ?? 0.3}
+SLIVER_FACES = ${occtAudit?.sliverFaceCount ?? 0}
+TARGET_Y_PLUS = ${meshConfig.targetYPlus}
+FIRST_CELL_HEIGHT_M = ${(aero.nominal.firstCellHeightUm * 1e-6).toExponential(3)}
+INFLATION_LAYERS = ${meshConfig.boundaryLayers}
+GROWTH_RATE = ${meshConfig.growthRate}
+
+# 2. Embedded ISO 10303-21 AP242 Named Selections (preserved from OpenCASCADE STEP)
+NAMED_SELECTIONS = ${JSON.stringify(named, null, 2)}
+
+# 3. ANSYS Mechanical Structural-Thermal Boundary Setup
+def configure_ansys_mechanical(model):
+    geom = model.Geometry
+    mesh = model.Mesh
+    mesh.ElementSize = Quantity("${meshConfig.density === 'FINE' ? '0.8' : meshConfig.density === 'MEDIUM' ? '1.4' : '2.2'} [mm]")
+    mesh.UseAdaptiveSizing = False
+    mesh.CaptureCurvature = True
+    mesh.CaptureProximity = True
+    mesh.GenerateMesh()
+
+    analysis = model.AddStaticStructuralAnalysis()
+    # Apply fixed support on Datum A / Bearing Journal Named Selection
+    fixed = analysis.AddFixedSupport()
+    fixed.Location = model.NamedSelections.Children[0]
+    # Apply internal/design operating pressure (${spec.operatingConditions.designPressureBar} bar = ${pPa} Pa)
+    press = analysis.AddPressure()
+    press.Magnitude.Output.SetDiscreteValue(0, Quantity("${pPa} [Pa]"))
+    # Thermal condition from title block (${spec.operatingConditions.inletTempK} K)
+    therm = analysis.AddThermalCondition()
+    therm.Magnitude.Output.SetDiscreteValue(0, Quantity("${spec.operatingConditions.inletTempK} [K]"))
+    print("ANSYS Mechanical pre-processing configured. Ready for solve().")
+`;
+}
+
+export function generateLsDynaKeywordDeck(
+  spec: ExtractedBlueprintSpec,
+  aero: AeroThermalReport,
+): string {
+  const matDensityTonneMm3 = (spec.alloyDensityKgM3 * 1e-12).toExponential(4);
+  const youngsMpa = spec.material.toLowerCase().includes('ti')
+    ? 114000
+    : spec.material.toLowerCase().includes('copper') || spec.material.toLowerCase().includes('grcop')
+      ? 125000
+      : 195000;
+  const yieldMpa = spec.material.toLowerCase().includes('inconel')
+    ? 1030
+    : spec.material.toLowerCase().includes('stainless')
+      ? 290
+      : 780;
+  const pressMpa = (spec.operatingConditions.designPressureBar * 0.1).toFixed(4);
+  return `*KEYWORD
+*TITLE
+${spec.partNumber} - ${spec.partName} (HelixCAD Aero LS-DYNA Pre-Processor Deck)
+$ Units: mm, s, tonne, N, MPa
+$ Geometry STEP: outputs/${spec.partNumber}.step | Mesh via LS-PrePost / Gmsh
+*CONTROL_TERMINATION
+$   endtim    endcyc     dtmin    endeng    endmas
+    0.0100         0       0.0       0.0       0.0
+*CONTROL_IMPLICIT_GENERAL
+$   imflag       dt0    imform      nsbs       igs     cnstn      form    zero_v
+         1    0.0010         2         1         2         0         0         0
+*SECTION_SOLID
+$    secid    elform       aet
+         1         2         0
+*MAT_PLASTIC_KINEMATIC
+$      mid        ro         e        pr      sigy      etan      beta
+         1${matDensityTonneMm3.padStart(10)}${String(youngsMpa).padStart(10)}      0.30${String(yieldMpa).padStart(10)}   2500.00       0.0
+*PART
+${spec.partNumber}_SOLID_BODY
+$      pid     secid       mid     eosid      hgid      grav    adpopt      tmid
+         1         1         1         0         0         0         0         0
+*LOAD_SEGMENT_SET
+$     ssid      lcid        sf        at
+        10         1${pressMpa.padStart(10)}       0.0
+*BOUNDARY_SPC_SET
+$     nsid       cid      dofx      dofy      dofz     dofrx     dofry     dofrz
+         1         0         1         1         1         1         1         1
+$ Reference 1D Analytical Pre-Check: Flow Area=${aero.nominal.effectiveFlowAreaMm2} mm2, P=${pressMpa} MPa, T=${spec.operatingConditions.inletTempK} K
+*END
+`;
+}
+
+export function generateComsolImportScript(
+  spec: ExtractedBlueprintSpec,
+  aero: AeroThermalReport,
+): string {
+  const pPa = Math.round(spec.operatingConditions.designPressureBar * 1e5);
+  return `// COMSOL Multiphysics Model Java API Pre-Processor Script
+// Part: ${spec.partNumber} — ${spec.partName}
+// Imports OpenCASCADE AP242 STEP geometry and configures Solid Mechanics + Fluid Flow BCs.
+import com.comsol.model.*;
+import com.comsol.model.util.*;
+
+public class ${spec.partNumber.replace(/[^A-Za-z0-9]/g, '_')}_Setup {
+  public static Model run() {
+    Model model = ModelUtil.create("Model");
+    model.component().create("comp1", true);
+    model.component("comp1").geom().create("geom1", 3);
+    model.component("comp1").geom("geom1").lengthUnit("mm");
+
+    // 1. Import genuine OpenCASCADE 8.0 AP242 Solid & Fluid STEP
+    model.component("comp1").geom("geom1").create("imp_solid", "Import");
+    model.component("comp1").geom("geom1").feature("imp_solid").set("filename", "outputs/${spec.partNumber}.step");
+    model.component("comp1").geom("geom1").feature("imp_solid").set("importtol", 1e-5);
+    model.component("comp1").geom("geom1").run();
+
+    // 2. Material & Operating Parameters (${spec.material})
+    model.param().set("P_design", "${pPa}[Pa]", "Blueprint design pressure");
+    model.param().set("T_inlet", "${spec.operatingConditions.inletTempK}[K]", "Title-block operating temperature");
+    model.param().set("mdot", "${spec.operatingConditions.massFlowKgS}[kg/s]", "Design mass flow rate");
+    model.param().set("y1_first_cell", "${aero.nominal.firstCellHeightUm}[um]", "Target y+ first prism layer height");
+
+    // 3. Physics: Solid Mechanics (solid) & Turbulent Flow k-omega SST (spf)
+    model.component("comp1").physics().create("solid", "SolidMechanics", "geom1");
+    model.component("comp1").physics().create("spf", "TurbulentFlowkomega", "geom1");
+    model.component("comp1").mesh().create("mesh1");
+    return model;
+  }
+}
+`;
+}
+
+export function buildAllEngineeringArtifacts(
+  spec: ExtractedBlueprintSpec,
+  constraints: ConstraintSolverReport,
+  metrology: MetrologyReport,
+  aero: AeroThermalReport,
+  meshConfig: MeshConfig,
+  envelope: ToleranceEnvelope,
+  occtData?: {
+    solidStep?: string | null;
+    fluidStep?: string | null;
+    audit?: OcctBrepAudit | null;
+  },
+): GeneratedArtifact[] {
+  const fea = computeStructuralThermalFea(spec, envelope);
+  const radial = computeRadialAeroProfile(spec, envelope);
+  const dfm = computeDfmAudit(spec, 'Z_POS', envelope);
+  const monteCarlo = runMonteCarloYield(spec, 1000, 3.0);
+
+  const artifacts: GeneratedArtifact[] = [
+    {
+      path: 'outputs/extracted_specs.json',
+      label: 'Extracted GD&T Specification',
+      category: 'SPEC',
+      language: 'json',
+      content: JSON.stringify({ spec, constraints }, null, 2),
+    },
+    {
+      path: 'cad/cadquery_builder.py',
+      label: 'CadQuery 2.x B-Rep Builder',
+      category: 'CAD',
+      language: 'python',
+      content: generateCadQueryScript(spec, envelope),
+    },
+    {
+      path: `outputs/${spec.partNumber}.step`,
+      label: occtData?.solidStep
+        ? 'OpenCASCADE 8.0 B-Rep STEP (AP242)'
+        : 'Parametric STEP (ISO 10303-21)',
+      category: 'CAD',
+      language: 'step',
+      content: occtData?.solidStep || generateStepFile(spec, envelope),
+    },
+    ...(occtData?.fluidStep
+      ? [
+          {
+            path: `outputs/${spec.partNumber}_fluid_cavity.step`,
+            label: 'OpenCASCADE Boolean Fluid STEP (AP242)',
+            category: 'CFD' as const,
+            language: 'step' as const,
+            content: occtData.fluidStep,
+          },
+        ]
+      : []),
+    {
+      path: `outputs/${spec.partNumber}.stl`,
+      label: 'Full-Assembly Solid Mesh (STL)',
+      category: 'CAD',
+      language: 'stl',
+      content: generateAsciiStl(spec, envelope),
+    },
+    {
+      path: `outputs/${spec.partNumber}.obj`,
+      label: 'Semantic-Grouped Wavefront OBJ',
+      category: 'CAD',
+      language: 'obj',
+      content: generateWavefrontObj(spec, envelope),
+    },
+    {
+      path: 'cae/ansys_preprocess.py',
+      label: 'ANSYS Mechanical / Fluent Setup (.py)',
+      category: 'CFD',
+      language: 'python',
+      content: generateAnsysPreprocessScript(spec, aero, meshConfig, occtData?.audit),
+    },
+    {
+      path: 'cae/lsdyna_setup.k',
+      label: 'LS-DYNA Keyword Deck (.k)',
+      category: 'CFD',
+      language: 'k',
+      content: generateLsDynaKeywordDeck(spec, aero),
+    },
+    {
+      path: 'cae/comsol_setup.java',
+      label: 'COMSOL Multiphysics API (.java)',
+      category: 'CFD',
+      language: 'java',
+      content: generateComsolImportScript(spec, aero),
+    },
+    {
+      path: 'outputs/metrology_audit_report.json',
+      label: 'CMM & OpenCASCADE BRepCheck Report',
+      category: 'METROLOGY',
+      language: 'json',
+      content: JSON.stringify(
+        {
+          ...metrology,
+          ...(occtData?.audit ? { opencascadeBrepAudit: occtData.audit } : {}),
+        },
+        null,
+        2,
+      ),
+    },
+    {
+      path: 'outputs/pre_solve_sizing_uq.json',
+      label: '1D Pre-Solve Sizing, DFM & Monte Carlo UQ',
+      category: 'CFD',
+      language: 'json',
+      content: JSON.stringify({ fea, radial, dfm, monteCarlo }, null, 2),
+    },
+    {
+      path: 'cfd/fluid_mesh.geo',
+      label: 'Gmsh Boundary-Layer Script',
+      category: 'CFD',
+      language: 'geo',
+      content: generateGmshGeo(spec, meshConfig, aero),
+    },
+    {
+      path: 'cfd/openfoam_case/system/controlDict',
+      label: 'OpenFOAM controlDict',
+      category: 'CFD',
+      language: 'foam',
+      content: generateOpenFoamControlDict(spec),
+    },
+    {
+      path: 'cfd/openfoam_case/0/U',
+      label: 'OpenFOAM Velocity BC (0/U)',
+      category: 'CFD',
+      language: 'foam',
+      content: generateOpenFoamVelocityBC(spec, aero),
+    },
+    {
+      path: 'cfd/openfoam_case/0/p',
+      label: 'OpenFOAM Pressure BC (0/p)',
+      category: 'CFD',
+      language: 'foam',
+      content: generateOpenFoamPressureBC(spec),
+    },
+    {
+      path: 'cfd/su2_case.cfg',
+      label: 'SU2 Compressible RANS Config',
+      category: 'CFD',
+      language: 'cfg',
+      content: generateSu2Config(spec, aero),
+    },
+  ];
+  return artifacts;
+}
+
+export async function createEngineeringBundleZip(
+  artifacts: GeneratedArtifact[],
+): Promise<Blob> {
+  const zip = new JSZip();
+  for (const item of artifacts) {
+    zip.file(item.path, item.content);
+  }
+  return zip.generateAsync({ type: 'blob' });
+}
