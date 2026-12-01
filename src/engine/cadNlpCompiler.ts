@@ -1,19 +1,21 @@
 import { BENCHMARK_SPECS, cloneSpec } from './benchmarks';
+import { extractGeometricContract } from './brepProofVerifier';
+import { synthesizeEquationCadSpec } from './equationCad';
 import type { CadBooleanOp, CadProgramIR, ExtractedBlueprintSpec } from './types';
 
 function extractNumberAfter(text: string, regex: RegExp, fallback: number): number {
   const m = text.match(regex);
   if (!m) return fallback;
-  const val = Number(m[1]);
+  const raw = m.slice(1).find((g) => g !== undefined && g !== '');
+  const val = Number(raw);
   return Number.isFinite(val) && val > 0 ? val : fallback;
 }
 
 /**
  * Deterministic Parametric NLP Geometry Compiler for CadProgramIR v2.0.
- * Parses mechanical prompt specifications (diameters, lengths, wall thickness,
- * blade/fin counts, bolt circles, shells, cross-ports, fillets, chamfers) into
- * watertight OpenCASCADE 8.0 CadProgramIR v2.0 definitions.
- * Used as a fast zero-latency fallback when GEMINI_API_KEY is not configured or unavailable.
+ * Parses mechanical prompt specifications (gears, brackets, plates, shafts,
+ * cooling chambers, impellers, valves, rocket nozzles) into watertight
+ * OpenCASCADE 8.0 CadProgramIR v2.0 definitions without mixing old vault parts.
  */
 export function synthesizeCadProgramFromPrompt(
   prompt: string,
@@ -23,6 +25,38 @@ export function synthesizeCadProgramFromPrompt(
   equationsSolved: string[];
 } {
   const lower = `${prompt} ${fileName ?? ''}`.toLowerCase();
+
+  // Direct mathematical equation compilers for Gears & Regenerative Cooling Chambers
+  if (/\b(?:spur\s*)?gear\b|\bpinion\b|\binvolute\b|\bteeth\b/i.test(lower)) {
+    const moduleMm = extractNumberAfter(lower, /(?:module|mod|m)\s*[:=]?\s*(\d+(?:\.\d+)?)/i, 2.5);
+    const toothCount = Math.round(extractNumberAfter(lower, /(\d+)\s*(?:teeth|tooth|t\b)|z\s*[:=]?\s*(\d+)/i, 18));
+    const faceWidthMm = extractNumberAfter(lower, /(?:face\s*width|width|thick(?:ness)?)\s*[:=]?\s*(\d+(?:\.\d+)?)/i, 16);
+    const boreDiameterMm = extractNumberAfter(lower, /(?:bore|shaft)\s*(?:dia(?:meter)?|ø)?\s*[:=]?\s*(\d+(?:\.\d+)?)/i, 14);
+    const gearSpec = synthesizeEquationCadSpec('involute_gear', {
+      moduleMm,
+      toothCount,
+      faceWidthMm,
+      boreDiameterMm,
+      pressureAngleDeg: 20,
+    });
+    return { spec: gearSpec, equationsSolved: gearSpec.synthesisNotes ?? [] };
+  }
+
+  if (/regen(?:erative)?|cooling\s*chamber|heat\s*exchanger|cooling\s*jacket/i.test(lower)) {
+    const innerBoreMm = extractNumberAfter(lower, /(?:inner|bore|id)\s*(?:dia(?:meter)?|ø)?\s*[:=]?\s*(\d+(?:\.\d+)?)/i, 38);
+    const jacketOdMm = extractNumberAfter(lower, /(?:outer|od|jacket)\s*(?:dia(?:meter)?|ø)?\s*[:=]?\s*(\d+(?:\.\d+)?)/i, Math.max(innerBoreMm + 24, 64));
+    const channelCount = Math.round(extractNumberAfter(lower, /(\d+)\s*(?:cooling\s*)?channels?/i, 16));
+    const axialLengthMm = extractNumberAfter(lower, /(\d+(?:\.\d+)?)\s*mm\s*(?:long|length)|length\s*[:=]?\s*(\d+(?:\.\d+)?)/i, 68);
+    const regenSpec = synthesizeEquationCadSpec('regen_chamber', {
+      innerBoreMm,
+      jacketOdMm,
+      channelCount,
+      axialLengthMm,
+      ribThicknessMm: 2.0,
+    });
+    return { spec: regenSpec, equationsSolved: regenSpec.synthesisNotes ?? [] };
+  }
+
   const baseTemplate =
     BENCHMARK_SPECS.find((b) => b.id === 'rkt-noz-laval') ??
     BENCHMARK_SPECS.find((b) => b.partFamily === 'custom_program') ??
@@ -33,17 +67,26 @@ export function synthesizeCadProgramFromPrompt(
   spec.sourceKind = fileName?.toLowerCase().endsWith('.pdf') ? 'PAPER_PDF' : 'PROMPT_SYNTHESIS';
   spec.uploadedImageUrl = undefined;
   spec.reconstructionClockingOffsetDeg = 0;
+  // Strip any inherited benchmark ambiguities so the synthesized part is clean
+  spec.features.forEach((ft) => {
+    ft.status = 'VERIFIED';
+    ft.reason = undefined;
+    ft.candidates = undefined;
+  });
 
   // Material detection
   if (/ti[- ]?6|titanium/i.test(lower)) {
     spec.material = 'Ti-6Al-4V (AMS 4928)';
     spec.alloyDensityKgM3 = 4430;
-  } else if (/al\s?6061|aluminum|aluminium/i.test(lower)) {
+  } else if (/al\s?6061|7075|aluminum|aluminium/i.test(lower)) {
     spec.material = 'Al 6061-T6 (AMS 4027)';
     spec.alloyDensityKgM3 = 2700;
   } else if (/316l|stainless|ss316/i.test(lower)) {
     spec.material = '316L Stainless Steel (AMS 5653)';
     spec.alloyDensityKgM3 = 8000;
+  } else if (/steel|4140|1018/i.test(lower)) {
+    spec.material = 'AISI 4140 Alloy Steel';
+    spec.alloyDensityKgM3 = 7850;
   } else {
     spec.material = 'Inconel 718 (AMS 5662)';
     spec.alloyDensityKgM3 = 8190;
@@ -52,7 +95,172 @@ export function synthesizeCadProgramFromPrompt(
   let program: CadProgramIR;
   let equationsSolved: string[];
 
-  if (/impeller|rotor|compressor|pump|turbine|blade/i.test(lower)) {
+  if (/bracket|plate|block|mount(?:ing)?\s*plate|gusset|baseplate|heatsink|heat\s*sink/i.test(lower)) {
+    const contract = extractGeometricContract(prompt);
+    const width = Math.max(
+      20,
+      Math.min(
+        400,
+        contract.envelope.lengthMm ??
+          extractNumberAfter(lower, /(\d+(?:\.\d+)?)\s*(?:mm\s*)?(?:x|×)\s*\d+|width\s*[:=]?\s*(\d+(?:\.\d+)?)/i, 96),
+      ),
+    );
+    const depth = Math.max(
+      16,
+      Math.min(
+        400,
+        contract.envelope.widthMm ??
+          extractNumberAfter(lower, /\d+(?:\.\d+)?\s*(?:mm\s*)?(?:x|×)\s*(\d+(?:\.\d+)?)|depth\s*[:=]?\s*(\d+(?:\.\d+)?)/i, 72),
+      ),
+    );
+    const thick = Math.max(
+      2,
+      Math.min(
+        100,
+        contract.envelope.thicknessMm ??
+          extractNumberAfter(lower, /(\d+(?:\.\d+)?)\s*mm\s*thick|thick(?:ness)?\s*[:=]?\s*(\d+(?:\.\d+)?)/i, 12),
+      ),
+    );
+    const hw = width / 2;
+    const hd = depth / 2;
+    const ch = contract.edgeChamferMm ? Math.min(contract.edgeChamferMm, Math.min(hw, hd) * 0.2) : 0;
+
+    const polygon: [number, number][] =
+      ch > 0
+        ? [
+            [-hw + ch, -hd],
+            [hw - ch, -hd],
+            [hw, -hd + ch],
+            [hw, hd - ch],
+            [hw - ch, hd],
+            [-hw + ch, hd],
+            [-hw, hd - ch],
+            [-hw, -hd + ch],
+          ]
+        : [
+            [-hw, -hd],
+            [hw, -hd],
+            [hw, hd],
+            [-hw, hd],
+          ];
+
+    const ops: CadBooleanOp[] = [];
+    let primaryBore = 0;
+    let totalHoles = 0;
+
+    for (const h of contract.holes) {
+      totalHoles += h.count;
+      const cutLen = h.through ? thick + 6 : (h.depthMm ?? thick) + 2;
+      const zStart = h.through ? -thick / 2 - 3 : thick / 2 - (h.depthMm ?? thick);
+      if (h.placement === 'CENTER') {
+        primaryBore = h.diameterMm;
+        ops.push({
+          op: 'cylinder_cut',
+          label: h.label,
+          radiusMm: h.diameterMm / 2,
+          lengthMm: cutLen,
+          originMm: [0, 0, zStart],
+          axis: 'Z',
+        });
+      } else if (h.expectedCentersXY && h.expectedCentersXY.length > 0) {
+        h.expectedCentersXY.forEach(([cx, cy], idx) => {
+          ops.push({
+            op: 'cylinder_cut',
+            label: `${h.label} #${idx + 1}`,
+            radiusMm: h.diameterMm / 2,
+            lengthMm: cutLen,
+            originMm: [cx, cy, zStart],
+            axis: 'Z',
+          });
+        });
+      }
+    }
+
+    for (const s of contract.slots) {
+      const cutH = s.through ? thick + 6 : (s.depthMm ?? thick) + 2;
+      const zMid = s.through ? 0 : thick / 2 - (s.depthMm ?? thick) / 2;
+      ops.push({
+        op: 'box_cut',
+        label: s.label,
+        widthMm: s.axisAlong === 'Y' ? s.widthMm : s.lengthMm,
+        depthMm: s.axisAlong === 'Y' ? s.lengthMm : s.widthMm,
+        heightMm: cutH,
+        centerMm: [s.centerXY[0], s.centerXY[1], zMid],
+        rotationZDeg: 0,
+      });
+    }
+
+    // Only apply default mounting holes if user gave a generic prompt with zero explicit holes/slots
+    if (contract.holes.length === 0 && contract.slots.length === 0) {
+      const holeX = hw - Math.max(10, width * 0.15);
+      const holeY = hd - Math.max(10, depth * 0.15);
+      totalHoles = 4;
+      [
+        [holeX, holeY],
+        [-holeX, holeY],
+        [-holeX, -holeY],
+        [holeX, -holeY],
+      ].forEach(([cx, cy], idx) => {
+        ops.push({
+          op: 'cylinder_cut',
+          label: `Corner Mount Hole #${idx + 1} (M6)`,
+          radiusMm: 3.3,
+          lengthMm: thick + 6,
+          originMm: [cx, cy, -thick / 2 - 3],
+          axis: 'Z',
+        });
+      });
+    }
+
+    const prefix = /bracket/i.test(lower) ? 'BRK' : 'PLT';
+    spec.partNumber = `${prefix}-${Math.round(width)}X${Math.round(depth)}`;
+    spec.partName = `Precision ${/bracket/i.test(lower) ? 'Structural Bracket' : 'Base Plate'} (${width}×${depth}×${thick} mm)`;
+    spec.operatingConditions.fluidMedium = 'Ambient Air (Structural)';
+    spec.operatingConditions.inletTempK = 300;
+    spec.operatingConditions.designPressureBar = 1.0;
+
+    program = {
+      version: '2.0',
+      summary: `Precision ${width}×${depth}×${thick} mm plate (${contract.holes.length} hole groups, ${contract.slots.length} slots)`,
+      base: {
+        kind: 'extrude',
+        polygon,
+        thicknessMm: thick,
+        zStartMm: -thick / 2,
+      },
+      operations: ops,
+      namedSelections: [
+        { name: 'datum_a_base_face', role: 'SUPPORT' },
+        { name: 'mounting_features', role: 'LOAD' },
+      ],
+    };
+
+    equationsSolved = [
+      `Planform ${width} × ${depth} × ${thick} mm (${ch > 0 ? `${ch} mm chamfers` : 'sharp 90° corners'})`,
+      ...contract.summaryLines.slice(1, 5),
+    ];
+    patchSpecFeatures(
+      spec,
+      {
+        flange_od: Math.max(width, depth),
+        shroud_od: width,
+        shroud_id: depth,
+        hub_od: primaryBore > 0 ? primaryBore + 12 : Math.min(width, depth) * 0.4,
+        hub_bore: primaryBore > 0 ? primaryBore : 10,
+        axial_length: thick,
+        vane_thickness: thick,
+        bolt_count: totalHoles || 4,
+      },
+      {
+        flange_od: `Plate Length (${width} mm)`,
+        shroud_od: `Plate Length (${width} mm)`,
+        shroud_id: `Plate Width (${depth} mm)`,
+        hub_bore: primaryBore > 0 ? `Central Bore Dia (Ø${primaryBore})` : `Feature Width`,
+        axial_length: `Plate Thickness (${thick} mm)`,
+        bolt_count: `Through-Hole Count`,
+      },
+    );
+  } else if (/impeller|rotor|compressor|pump|turbine|blade/i.test(lower)) {
     const od = Math.max(44, Math.min(140, extractNumberAfter(lower, /(?:ø|od|outer\s*diameter|dia(?:meter)?)\s*[:=]?\s*(\d+(?:\.\d+)?)/i, 72)));
     const bore = Math.max(8, Math.min(od * 0.45, extractNumberAfter(lower, /(?:bore|shaft)\s*(?:dia(?:meter)?|ø)?\s*[:=]?\s*(\d+(?:\.\d+)?)|(?:ø|dia)\s*(\d+(?:\.\d+)?)\s*(?:mm\s*)?(?:shaft|bore)/i, 18)));
     const height = Math.max(16, Math.min(80, extractNumberAfter(lower, /(\d+(?:\.\d+)?)\s*mm\s*(?:hub\s*)?(?:height|thick|length)|(?:height|length)\s*[:=]?\s*(\d+(?:\.\d+)?)/i, 26)));
@@ -170,6 +378,73 @@ export function synthesizeCadProgramFromPrompt(
         vane_exit_angle: `Blade Backsweep Twist Angle`,
         vane_thickness: `Impeller Blade Thickness`,
         bolt_count: `Backplate Balance Hole Count`,
+      },
+    );
+  } else if (/\bshaft\b|\bspindle\b|\baxle\b|\bpiston\b|\bpin\b/i.test(lower) && !/valve|manifold|housing|nozzle/i.test(lower)) {
+    const length = Math.max(30, Math.min(200, extractNumberAfter(lower, /(\d+(?:\.\d+)?)\s*mm\s*(?:long|length)|length\s*[:=]?\s*(\d+(?:\.\d+)?)/i, 86)));
+    const majorOd = Math.max(16, Math.min(90, extractNumberAfter(lower, /(?:ø|od|dia(?:meter)?)\s*[:=]?\s*(\d+(?:\.\d+)?)/i, 36)));
+    const journalOd = Number((majorOd * 0.62).toFixed(1));
+    const bore = Math.max(4, Math.min(journalOd * 0.55, extractNumberAfter(lower, /bore\s*(?:ø|dia)?\s*[:=]?\s*(\d+(?:\.\d+)?)/i, 10)));
+    const halfL = length / 2;
+    const rMaj = majorOd / 2;
+    const rJour = journalOd / 2;
+    const rBore = bore / 2;
+
+    spec.partNumber = `SHF-${Math.round(majorOd)}X${Math.round(length)}`;
+    spec.partName = `Stepped Precision Drive Shaft (Ø${majorOd}×${length} mm)`;
+    program = {
+      version: '2.0',
+      summary: `Stepped CNC turned shaft (Ø${majorOd} mm shoulder, Ø${journalOd} mm bearing journals, Ø${bore} mm hollow bore, ${length} mm length)`,
+      base: {
+        kind: 'revolve',
+        start: [rBore, -halfL],
+        segments: [
+          { kind: 'line', to: [rJour, -halfL] },
+          { kind: 'line', to: [rJour, -halfL * 0.38] },
+          { kind: 'line', to: [rMaj, -halfL * 0.38] },
+          { kind: 'line', to: [rMaj, halfL * 0.38] },
+          { kind: 'line', to: [rJour, halfL * 0.38] },
+          { kind: 'line', to: [rJour, halfL] },
+          { kind: 'line', to: [rBore, halfL] },
+        ],
+      },
+      operations: [
+        {
+          op: 'box_cut',
+          label: 'DIN 6885 Drive Keyway Slot',
+          widthMm: 5.0,
+          depthMm: 3.5,
+          heightMm: Number((length * 0.28).toFixed(1)),
+          centerMm: [rJour - 1.0, 0, Number((halfL * 0.68).toFixed(1))],
+          rotationZDeg: 0,
+        },
+      ],
+      namedSelections: [
+        { name: 'bearing_journal_left', role: 'SUPPORT' },
+        { name: 'bearing_journal_right', role: 'SUPPORT' },
+        { name: 'central_shoulder_datum', role: 'LOAD' },
+      ],
+    };
+    equationsSolved = [
+      `Stepped axisymmetric drive shaft: Ø${majorOd} mm central shoulder, Ø${journalOd} mm H7 journals, L = ${length} mm`,
+      `Hollow weight-saving bore Ø${bore} mm + DIN 6885 drive keyway on output journal`,
+    ];
+    patchSpecFeatures(
+      spec,
+      {
+        flange_od: majorOd,
+        shroud_od: majorOd,
+        shroud_id: journalOd,
+        hub_od: journalOd,
+        hub_bore: bore,
+        axial_length: length,
+      },
+      {
+        flange_od: `Major Shoulder OD (Ø${Math.round(majorOd)})`,
+        shroud_od: `Major Shoulder OD`,
+        hub_od: `Bearing Journal OD (Ø${journalOd})`,
+        hub_bore: `Hollow Through-Bore (Ø${Math.round(bore)})`,
+        axial_length: `Overall Shaft Length (${Math.round(length)} mm)`,
       },
     );
   } else if (/valve|manifold|housing|chamber|body|shell|cross-?port/i.test(lower)) {

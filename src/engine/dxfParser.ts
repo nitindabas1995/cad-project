@@ -100,6 +100,12 @@ export function parseDxfToBlueprintSpec(
   }
   flushEntity();
 
+  if (Object.keys(entityCounts).length === 0) {
+    throw new Error(
+      `Invalid or empty DXF file "${fileName}": no ENTITIES section or geometric primitives found.`,
+    );
+  }
+
   const radii = circles.map((c) => c.r);
   const uniqueDiameters = Array.from(
     new Set(radii.map((r) => Number((r * 2).toFixed(2)))),
@@ -153,45 +159,143 @@ export function parseDxfToBlueprintSpec(
       axis: 'Z' as const,
     }));
 
-    const spec = cloneSpec(BENCHMARK_SPECS[0]);
-    const cleanName = fileName.replace(/\.dxf$/i, '').toUpperCase().slice(0, 24);
-    spec.id = `dxf-custom-${Date.now()}`;
-    spec.partNumber = cleanName || 'DXF-CUSTOM-01';
-    spec.partName = `Custom Vector DXF Extrusion (${fileName})`;
-    spec.partFamily = 'custom_program';
-    spec.sourceKind = 'DXF_VECTOR';
-    spec.reconstructionClockingOffsetDeg = 0;
-    spec.cadProgram = {
-      version: '1.0',
-      summary: `Direct DXF contour extrusion (${centeredPoly.length} vertices, ${widthMm}×${heightMm}×${thicknessMm} mm) with ${holeOps.length} drilled holes.`,
-      base: {
-        kind: 'extrude',
-        polygon: centeredPoly,
-        thicknessMm,
-        zStartMm: -thicknessMm / 2,
+    const cleanName = fileName.replace(/\.dxf$/i, '').toUpperCase().replace(/[^A-Z0-9_-]/g, '-').slice(0, 24) || 'DXF-CUSTOM-01';
+    const spec: ExtractedBlueprintSpec = {
+      schemaVersion: '2.0.0',
+      id: `dxf-custom-${Date.now()}`,
+      partNumber: cleanName,
+      partName: `Vector DXF Extrusion (${fileName})`,
+      partFamily: 'custom_program',
+      sourceKind: 'DXF_VECTOR',
+      draftingStandard: 'ISO_GPS_1101',
+      projectionAngle: 'THIRD_ANGLE',
+      units: 'mm',
+      revision: 'A',
+      material: '6061-T6 Aluminum (AMS 4027)',
+      alloyDensityKgM3: 2700,
+      operatingConditions: {
+        fluidMedium: 'Ambient Air (Mechanical Component)',
+        fluidDensityKgM3: 1.225,
+        dynamicViscosityPaS: 1.81e-5,
+        inletTempK: 298,
+        designPressureBar: 1.013,
+        massFlowKgS: 0,
+        targetYPlus: 1.0,
+        surfaceRoughnessUm: 1.6,
       },
-      operations: holeOps,
-      namedSelections: [
-        { name: 'dxf_extruded_perimeter', role: 'WALL' },
-        { name: 'datum_a_bottom_face', role: 'SUPPORT' },
-        { name: 'top_mating_face', role: 'LOAD' },
-        ...(holeOps.length > 0 ? [{ name: 'mounting_holes', role: 'DATUM' as const }] : []),
+      datums: [
+        {
+          id: 'A',
+          type: 'plane',
+          feature: 'Bottom Mounting Plane (Z-Min)',
+          description: 'Primary seating plane of extruded DXF contour',
+        },
+        {
+          id: 'B',
+          type: 'axis',
+          feature: 'Principal Geometric Centerline (Z)',
+          description: 'Centerline datum axis',
+        },
       ],
+      features: [
+        {
+          id: 'DXF-01',
+          key: 'flange_od',
+          label: 'Outer Profile Width',
+          nominal: widthMm,
+          unit: 'mm',
+          tolPlus: 0.1,
+          tolMinus: 0.1,
+          min: Math.max(5, Number((widthMm * 0.45).toFixed(1))),
+          max: Number((widthMm * 1.85).toFixed(1)),
+          step: 0.5,
+          materialSense: 'EXTERNAL',
+          status: 'VERIFIED',
+          confidence: 1.0,
+          sourceView: 'FRONT',
+          bboxNorm: [0.5, 0.5, 0.1, 0.05],
+          semanticFaceTag: 'dxf_extruded_perimeter',
+        },
+        {
+          id: 'DXF-02',
+          key: 'shroud_od',
+          label: 'Outer Profile Height',
+          nominal: heightMm,
+          unit: 'mm',
+          tolPlus: 0.1,
+          tolMinus: 0.1,
+          min: Math.max(5, Number((heightMm * 0.45).toFixed(1))),
+          max: Number((heightMm * 1.85).toFixed(1)),
+          step: 0.5,
+          materialSense: 'EXTERNAL',
+          status: 'VERIFIED',
+          confidence: 1.0,
+          sourceView: 'FRONT',
+          bboxNorm: [0.5, 0.5, 0.1, 0.05],
+          semanticFaceTag: 'dxf_extruded_perimeter',
+        },
+        {
+          id: 'DXF-03',
+          key: 'axial_length',
+          label: 'Extrusion Thickness',
+          nominal: thicknessMm,
+          unit: 'mm',
+          tolPlus: 0.1,
+          tolMinus: 0.1,
+          min: 1,
+          max: Math.max(50, thicknessMm * 3),
+          step: 0.5,
+          materialSense: 'EXTERNAL',
+          status: 'VERIFIED',
+          confidence: 1.0,
+          sourceView: 'SECTION_A_A',
+          bboxNorm: [0.5, 0.5, 0.1, 0.05],
+          semanticFaceTag: 'top_mating_face',
+        },
+        {
+          id: 'DXF-04',
+          key: 'bolt_count',
+          label: 'Drilled Through-Holes',
+          nominal: holeOps.length,
+          unit: 'count',
+          tolPlus: 0,
+          tolMinus: 0,
+          min: 0,
+          max: 24,
+          step: 1,
+          materialSense: 'NEUTRAL',
+          status: 'VERIFIED',
+          confidence: 1.0,
+          sourceView: 'FRONT',
+          bboxNorm: [0.5, 0.5, 0.1, 0.05],
+          semanticFaceTag: 'mounting_holes',
+        },
+      ],
+      titleBlockNotes: [
+        `RECONSTRUCTED DIRECTLY FROM DXF LWPOLYLINE (${centeredPoly.length} VERTICES, ${holeOps.length} HOLES)`,
+        `ENVELOPE: ${widthMm} × ${heightMm} × ${thicknessMm} mm`,
+        ...texts.slice(0, 2),
+      ],
+      resolutionAuditLog: [],
+      reconstructionClockingOffsetDeg: 0,
+      cadProgram: {
+        version: '2.0',
+        summary: `Direct DXF contour extrusion (${centeredPoly.length} vertices, ${widthMm}×${heightMm}×${thicknessMm} mm) with ${holeOps.length} drilled holes.`,
+        base: {
+          kind: 'extrude',
+          polygon: centeredPoly,
+          thicknessMm,
+          zStartMm: -thicknessMm / 2,
+        },
+        operations: holeOps,
+        namedSelections: [
+          { name: 'dxf_extruded_perimeter', role: 'WALL' },
+          { name: 'datum_a_bottom_face', role: 'SUPPORT' },
+          { name: 'top_mating_face', role: 'LOAD' },
+          ...(holeOps.length > 0 ? [{ name: 'mounting_holes', role: 'DATUM' as const }] : []),
+        ],
+      },
     };
-
-    // Update parametric summary features to match DXF bounding envelope and clear ambiguities
-    for (const feat of spec.features) {
-      feat.status = 'VERIFIED';
-      feat.confidence = 1.0;
-      if (feat.key === 'flange_od') feat.nominal = Math.max(feat.min, Math.min(feat.max, Math.max(widthMm, heightMm)));
-      if (feat.key === 'axial_length') feat.nominal = Math.max(feat.min, Math.min(feat.max, thicknessMm));
-      if (feat.key === 'bolt_count') feat.nominal = Math.max(feat.min, Math.min(feat.max, Math.max(4, holeOps.length)));
-    }
-    spec.titleBlockNotes = [
-      `RECONSTRUCTED DIRECTLY FROM DXF LWPOLYLINE (${centeredPoly.length} VERTICES, ${holeOps.length} HOLES)`,
-      `ENVELOPE: ${widthMm} × ${heightMm} × ${thicknessMm} mm`,
-      ...texts.slice(0, 2),
-    ];
 
     return {
       entityCounts,
@@ -209,7 +313,7 @@ export function parseDxfToBlueprintSpec(
   spec.partNumber = cleanName || 'DXF-IMPORT-01';
   spec.partName = `Vector DXF Part (${fileName})`;
   spec.sourceKind = 'DXF_VECTOR';
-  spec.reconstructionClockingOffsetDeg = 1.5;
+  spec.reconstructionClockingOffsetDeg = 0;
 
   const setFeat = (key: string, val: number) => {
     const feat = spec.features.find((f) => f.key === key);

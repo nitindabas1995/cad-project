@@ -9,7 +9,12 @@ import {
   Wrench,
   X,
 } from 'lucide-react';
-import type { OcctClientState } from '../engine/occtTypes';
+import type {
+  OcctBrepAudit,
+  OcctClientState,
+  OcctTessellatedMesh,
+} from '../engine/occtTypes';
+import { apiFetchJson } from '../engine/safeFetch';
 import { computeStructuralThermalFea } from '../engine/structuralDfm';
 import type {
   AeroThermalReport,
@@ -38,7 +43,14 @@ interface EngineeringChatDrawerProps {
   activeStage: PipelineStage;
   occtState: OcctClientState;
   aeroReport: AeroThermalReport;
-  onApplyConversationalEdit: (nextSpec: ExtractedBlueprintSpec) => void;
+  onApplyConversationalEdit: (
+    nextSpec: ExtractedBlueprintSpec,
+    prebuiltOcct?: {
+      audit: OcctBrepAudit;
+      solidMesh: OcctTessellatedMesh;
+      fluidMesh: OcctTessellatedMesh;
+    } | null,
+  ) => void;
 }
 
 const ROLE_META: Record<
@@ -107,6 +119,25 @@ export function EngineeringChatDrawer({
     () => computeStructuralThermalFea(spec, envelope),
     [spec, envelope],
   );
+
+  // Reset conversation thread whenever the active part changes so prior part telemetry never leaks
+  const activePartIdRef = useRef<string>(spec.id);
+  useEffect(() => {
+    if (activePartIdRef.current !== spec.id) {
+      activePartIdRef.current = spec.id;
+      setError(null);
+      setInputText('');
+      setMessages([
+        {
+          id: 'welcome-msg',
+          role: 'model',
+          roleMode,
+          modelUsed: ROLE_META[roleMode].model,
+          text: `Switched active part to ${spec.partNumber} — ${spec.partName} (${spec.material}). Live OpenCASCADE 8.0 telemetry is synced; ask me to audit B-Rep topology, solver setup, or propose a 3D edit.`,
+        },
+      ]);
+    }
+  }, [spec.id, spec.partNumber, spec.partName, spec.material, roleMode]);
 
   useEffect(() => {
     if (isOpen) {
@@ -183,20 +214,23 @@ export function EngineeringChatDrawer({
         .filter((m) => m.id !== 'welcome-msg')
         .map((m) => ({ role: m.role, text: m.text }));
 
-      const res = await fetch('/api/engineering-chat', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          messages: apiMessages,
-          roleMode,
-          context: buildContextPayload(),
-        }),
-      });
-
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || 'Engineering AI request failed.');
-      }
+      const data = await apiFetchJson<{
+        reply: string;
+        modelUsed?: string;
+        suggestedCadEdit?: string;
+      }>(
+        '/api/engineering-chat',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            messages: apiMessages,
+            roleMode,
+            context: buildContextPayload(),
+          }),
+        },
+        { fallbackError: 'Engineering AI request failed.' },
+      );
 
       const assistantMsg: ChatMessage = {
         id: `mod-${Date.now()}`,
@@ -223,16 +257,30 @@ export function EngineeringChatDrawer({
     setApplyingEditId(msgId);
     setError(null);
     try {
-      const res = await fetch('/api/edit-cad', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ spec, instruction }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || 'Failed to apply B-Rep edit.');
-      }
-      onApplyConversationalEdit(data.spec);
+      const data = await apiFetchJson<{
+        spec: ExtractedBlueprintSpec;
+        changeSummary?: string;
+        occtAudit?: OcctBrepAudit;
+        solidMesh?: OcctTessellatedMesh;
+        fluidMesh?: OcctTessellatedMesh;
+      }>(
+        '/api/edit-cad',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ spec, instruction }),
+        },
+        { fallbackError: 'Failed to apply B-Rep edit.' },
+      );
+      const prebuilt =
+        data.occtAudit && data.solidMesh && data.fluidMesh
+          ? {
+              audit: data.occtAudit,
+              solidMesh: data.solidMesh,
+              fluidMesh: data.fluidMesh,
+            }
+          : null;
+      onApplyConversationalEdit(data.spec, prebuilt);
       setMessages((prev) =>
         prev.map((m) => (m.id === msgId ? { ...m, appliedEdit: true } : m)),
       );
@@ -272,6 +320,8 @@ export function EngineeringChatDrawer({
 
   return (
     <aside
+      role="dialog"
+      aria-modal="false"
       aria-label="HelixCAD AI Engineering Assistant"
       data-testid="engineering-chat-drawer"
       className="fixed inset-y-0 right-0 z-40 w-full sm:w-[410px] bg-[#0E1420] border-l border-[#22304A] flex flex-col shadow-2xl"

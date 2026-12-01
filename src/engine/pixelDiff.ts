@@ -1,4 +1,5 @@
 import { getFeatureMap } from './constraintSolver';
+import type { OcctTessellatedMesh } from './occtTypes';
 import type {
   ExtractedBlueprintSpec,
   MetrologyViewMode,
@@ -16,6 +17,7 @@ export interface RasterDiffResult {
   chamferMeanMm: number;
   hausdorff95Mm: number;
   hausdorffMaxMm: number;
+  sourceMode: 'OCCT_MESH_PROJECTION' | 'PARAMETRIC_SILHOUETTE';
 }
 
 export interface OptimizerIteration {
@@ -86,9 +88,110 @@ function drawRect(
   }
 }
 
+function fillTriangle(
+  grid: Uint8Array,
+  size: number,
+  x0: number,
+  y0: number,
+  x1: number,
+  y1: number,
+  x2: number,
+  y2: number,
+) {
+  const area = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0);
+  if (Math.abs(area) < 1e-4) return;
+  const invArea = 1 / area;
+  const minX = Math.max(0, Math.floor(Math.min(x0, x1, x2)));
+  const maxX = Math.min(size - 1, Math.ceil(Math.max(x0, x1, x2)));
+  const minY = Math.max(0, Math.floor(Math.min(y0, y1, y2)));
+  const maxY = Math.min(size - 1, Math.ceil(Math.max(y0, y1, y2)));
+  for (let y = minY; y <= maxY; y++) {
+    const py = y + 0.5;
+    for (let x = minX; x <= maxX; x++) {
+      const px = x + 0.5;
+      const w0 = ((x1 - px) * (y2 - py) - (y1 - py) * (x2 - px)) * invArea;
+      const w1 = ((x2 - px) * (y0 - py) - (y2 - py) * (x0 - px)) * invArea;
+      const w2 = 1 - w0 - w1;
+      if (w0 >= -1e-3 && w1 >= -1e-3 && w2 >= -1e-3) {
+        grid[y * size + x] = 1;
+      }
+    }
+  }
+}
+
 /**
- * Rasterizes the 2D projection mask of the part into a binary 128x128 pixel grid
- * for exact set-intersection IoU and 2D Chamfer Distance Transform calculations.
+ * Rasterizes the ACTUAL live OpenCASCADE 3D triangle mesh into a binary 128x128 orthographic
+ * silhouette mask for the requested view mode, rotated around Z by clockingDeg and scaled by envelope.
+ */
+function rasterizeOcctMeshMask(
+  mesh: OcctTessellatedMesh,
+  viewMode: MetrologyViewMode,
+  clockingDeg: number,
+  envelopeScale: number,
+  size = 128,
+): { mask: Uint8Array; mmPerPixel: number } {
+  const mask = new Uint8Array(size * size);
+  const verts = mesh.vertices;
+  const tris = mesh.triangles;
+  const vertCount = Math.floor(verts.length / 3);
+  if (vertCount < 3 || tris.length < 3) {
+    return { mask, mmPerPixel: 1.0 };
+  }
+
+  let minX = Infinity, maxX = -Infinity;
+  let minY = Infinity, maxY = -Infinity;
+  let minZ = Infinity, maxZ = -Infinity;
+  for (let i = 0; i < vertCount; i++) {
+    const x = verts[i * 3];
+    const y = verts[i * 3 + 1];
+    const z = verts[i * 3 + 2];
+    if (x < minX) minX = x;
+    if (x > maxX) maxX = x;
+    if (y < minY) minY = y;
+    if (y > maxY) maxY = y;
+    if (z < minZ) minZ = z;
+    if (z > maxZ) maxZ = z;
+  }
+  const cx = (minX + maxX) / 2;
+  const cy = (minY + maxY) / 2;
+  const cz = (minZ + maxZ) / 2;
+  const spanMm = Math.max(10, maxX - minX, maxY - minY, maxZ - minZ) * 1.2;
+  const mmPerPixel = spanMm / size;
+  const invMm = 1 / mmPerPixel;
+  const half = size / 2;
+
+  const rad = (clockingDeg * Math.PI) / 180;
+  const cosA = Math.cos(rad);
+  const sinA = Math.sin(rad);
+
+  const projectPt = (i: number): [number, number] => {
+    const dx = (verts[i * 3] - cx) * envelopeScale;
+    const dy = (verts[i * 3 + 1] - cy) * envelopeScale;
+    const dz = (verts[i * 3 + 2] - cz) * envelopeScale;
+    const rx = dx * cosA - dy * sinA;
+    const ry = dx * sinA + dy * cosA;
+    if (viewMode === 'FRONT') return [half + rx * invMm, half - ry * invMm];
+    if (viewMode === 'TOP') return [half + dz * invMm, half - ry * invMm];
+    return [half + dz * invMm, half - rx * invMm];
+  };
+
+  const triCount = Math.floor(tris.length / 3);
+  for (let t = 0; t < triCount; t++) {
+    const a = tris[t * 3];
+    const b = tris[t * 3 + 1];
+    const c = tris[t * 3 + 2];
+    if (a >= vertCount || b >= vertCount || c >= vertCount) continue;
+    const [x0, y0] = projectPt(a);
+    const [x1, y1] = projectPt(b);
+    const [x2, y2] = projectPt(c);
+    fillTriangle(mask, size, x0, y0, x1, y1, x2, y2);
+  }
+
+  return { mask, mmPerPixel };
+}
+
+/**
+ * Fallback parametric silhouette rasterizer used ONLY when live OCCT mesh is not yet compiled.
  */
 function rasterizeProjectionMask(
   spec: ExtractedBlueprintSpec,
@@ -99,38 +202,59 @@ function rasterizeProjectionMask(
 ): { mask: Uint8Array; mmPerPixel: number } {
   const f = getFeatureMap(spec, envelope);
   const mask = new Uint8Array(size * size);
-  const spanMm = Math.max(f.flange_od, f.axial_length * 1.6) * 1.25;
+  const spanMm = Math.max(f.flange_od || 40, (f.axial_length || 40) * 1.4) * 1.25;
   const mmPerPixel = spanMm / size;
   const px = (mm: number) => mm / mmPerPixel;
   const cx = size / 2;
   const cy = size / 2;
 
-  const rFlange = px(f.flange_od / 2);
-  const rShroudO = px(f.shroud_od / 2);
-  const rShroudI = px(f.shroud_id / 2);
-  const rHubO = px(f.hub_od / 2);
-  const rHubI = px(f.hub_bore / 2);
-  const boltPcdR = px((f.flange_od + f.shroud_od) / 4);
-  const vanes = Math.max(4, Math.round(f.vane_count));
-  const bolts = Math.max(4, Math.round(f.bolt_count));
+  const rFlange = px((f.flange_od || 40) / 2);
+  const rShroudO = px((f.shroud_od || 30) / 2);
+  const rShroudI = px((f.shroud_id || 15) / 2);
+  const rHubO = px((f.hub_od || 10) / 2);
+  const rHubI = px((f.hub_bore || 4) / 2);
+
+  if (spec.partFamily === 'precision_lathe_spool') {
+    if (viewMode === 'FRONT') {
+      drawDisk(mask, size, cx, cy, rFlange, 1);
+      drawDisk(mask, size, cx, cy, rHubI, 0);
+      const bcdR = px((f.shroud_od || 30) / 2);
+      const bolts = Math.max(2, Math.round(f.bolt_count || 4));
+      const rad = (clockingDeg * Math.PI) / 180;
+      for (let i = 0; i < bolts; i++) {
+        const a = rad + (i / bolts) * Math.PI * 2;
+        drawDisk(mask, size, cx + Math.cos(a) * bcdR, cy + Math.sin(a) * bcdR, Math.max(1.5, px(1.55)), 0);
+      }
+    } else {
+      const lenPx = px(f.axial_length || 76);
+      const x0 = cx - lenPx / 2;
+      drawRect(mask, size, x0, cy - rHubO, x0 + lenPx * 0.91, cy + rHubO, 1);
+      drawRect(mask, size, x0 + lenPx * 0.11, cy - rFlange, x0 + lenPx * 0.16, cy + rFlange, 1);
+      drawRect(mask, size, x0 + lenPx * 0.69, cy - rFlange, x0 + lenPx * 0.74, cy + rFlange, 1);
+      drawRect(mask, size, x0 + lenPx * 0.16, cy - rShroudI, x0 + lenPx * 0.69, cy + rShroudI, 1);
+      drawRect(mask, size, x0 + lenPx * 0.91, cy - rHubO * 0.8, x0 + lenPx, cy + rHubO * 0.8, 1);
+    }
+    return { mask, mmPerPixel };
+  }
+
+  const boltPcdR = px(((f.flange_od || 60) + (f.shroud_od || 48)) / 4);
+  const vanes = Math.max(4, Math.round(f.vane_count || 8));
+  const bolts = Math.max(4, Math.round(f.bolt_count || 6));
   const rad = (clockingDeg * Math.PI) / 180;
 
   if (viewMode === 'FRONT' || viewMode === 'TOP') {
-    // Solid flange + shroud minus inner bore + hub minus pilot bore
     drawDisk(mask, size, cx, cy, rFlange, 1);
     drawDisk(mask, size, cx, cy, rShroudI, 0);
     drawDisk(mask, size, cx, cy, rHubO, 1);
     drawDisk(mask, size, cx, cy, rHubI, 0);
 
-    // Bolt holes subtracted from flange
     for (let i = 0; i < bolts; i++) {
       const a = rad + (i / bolts) * Math.PI * 2 + Math.PI / bolts;
       drawDisk(mask, size, cx + Math.cos(a) * boltPcdR, cy + Math.sin(a) * boltPcdR, Math.max(2, px(3.4)), 0);
     }
 
-    // Swirl vanes bridging hub to shroud
-    const twist = (f.vane_exit_angle * Math.PI) / 180 * 0.34;
-    const vaneW = Math.max(1.2, px(f.vane_thickness) * 0.55);
+    const twist = ((f.vane_exit_angle || 30) * Math.PI) / 180 * 0.34;
+    const vaneW = Math.max(1.2, px(f.vane_thickness || 2) * 0.55);
     for (let i = 0; i < vanes; i++) {
       const a0 = rad + (i / vanes) * Math.PI * 2;
       drawThickSegment(
@@ -144,40 +268,29 @@ function rasterizeProjectionMask(
       );
     }
 
-    // Datum C keyway notch
     const kx = cx + Math.cos(rad) * (rFlange - px(2));
     const ky = cy + Math.sin(rad) * (rFlange - px(2));
     drawDisk(mask, size, kx, ky, Math.max(2, px(3)), 0);
   } else {
-    // Section A-A or HLR Composite: axial cut exposing internal vane helical phase
-    const lenPx = px(f.axial_length * 1.45);
+    const lenPx = px((f.axial_length || 46) * 1.45);
     const x0 = cx - lenPx / 2;
     const flangeT = Math.max(5, lenPx * 0.22);
 
-    // Top & bottom shroud + flange walls
     for (const sign of [-1, 1]) {
       drawRect(mask, size, x0, cy + sign * rFlange, x0 + flangeT, cy + sign * rShroudI, 1);
       drawRect(mask, size, x0 + flangeT, cy + sign * rShroudO, x0 + lenPx, cy + sign * rShroudI, 1);
       drawRect(mask, size, x0, cy + sign * rHubO, x0 + lenPx, cy + sign * rHubI, 1);
 
-      // Internal helical vane intersection curve (directly shifts axially with clocking phase)
       const shiftPx = (clockingDeg / 360) * lenPx * (viewMode === 'HLR_COMPOSITE' ? 6.5 : 5.2);
-      const vx0 = x0 + flangeT * 0.6 + shiftPx;
-      const vx1 = x0 + lenPx - 3 + shiftPx;
-      const vy0 = cy + sign * rHubO;
-      const vy1 = cy + sign * rShroudI;
-      drawThickSegment(mask, size, vx0, vy0, vx1, vy1, Math.max(1.5, px(f.vane_thickness) * 0.75));
-      if (viewMode === 'HLR_COMPOSITE') {
-        drawThickSegment(
-          mask,
-          size,
-          x0 + flangeT * 0.8 - shiftPx * 0.8,
-          cy + sign * (rHubO + 2),
-          x0 + lenPx - 5 - shiftPx * 0.8,
-          cy + sign * (rShroudI - 2),
-          1.4,
-        );
-      }
+      drawThickSegment(
+        mask,
+        size,
+        x0 + flangeT * 0.6 + shiftPx,
+        cy + sign * rHubO,
+        x0 + lenPx - 3 + shiftPx,
+        cy + sign * rShroudI,
+        Math.max(1.5, px(f.vane_thickness || 2) * 0.75),
+      );
     }
   }
 
@@ -254,6 +367,7 @@ export function computeRasterPixelDiff(
   viewMode: MetrologyViewMode,
   envelope: ToleranceEnvelope = 'NOMINAL',
   overrideClockingDeg?: number,
+  occtMesh?: OcctTessellatedMesh | null,
 ): RasterDiffResult {
   const size = 128;
   const clocking =
@@ -261,8 +375,15 @@ export function computeRasterPixelDiff(
       ? overrideClockingDeg
       : spec.reconstructionClockingOffsetDeg;
 
-  const ref = rasterizeProjectionMask(spec, viewMode, 0, 'NOMINAL', size);
-  const pred = rasterizeProjectionMask(spec, viewMode, clocking, envelope, size);
+  const useOcct = Boolean(occtMesh && occtMesh.vertices.length >= 9 && occtMesh.triangles.length >= 3);
+  const envScale = envelope === 'MMC' ? 1.003 : envelope === 'LMC' ? 0.997 : 1.0;
+
+  const ref = useOcct
+    ? rasterizeOcctMeshMask(occtMesh!, viewMode, 0, 1.0, size)
+    : rasterizeProjectionMask(spec, viewMode, 0, 'NOMINAL', size);
+  const pred = useOcct
+    ? rasterizeOcctMeshMask(occtMesh!, viewMode, clocking, envScale, size)
+    : rasterizeProjectionMask(spec, viewMode, clocking, envelope, size);
 
   let intersection = 0;
   let union = 0;
@@ -313,6 +434,7 @@ export function computeRasterPixelDiff(
     chamferMeanMm: Number(chamferMeanMm.toFixed(3)),
     hausdorff95Mm: Number(hausdorff95Mm.toFixed(3)),
     hausdorffMaxMm: Number(hausdorffMaxMm.toFixed(3)),
+    sourceMode: useOcct ? 'OCCT_MESH_PROJECTION' : 'PARAMETRIC_SILHOUETTE',
   };
 }
 
@@ -324,9 +446,10 @@ export function runClosedLoopOptimizer(
   spec: ExtractedBlueprintSpec,
   viewMode: MetrologyViewMode,
   envelope: ToleranceEnvelope = 'NOMINAL',
+  occtMesh?: OcctTessellatedMesh | null,
 ): ClosedLoopOptimizationTrace {
   let currentDeg = spec.reconstructionClockingOffsetDeg;
-  let currentEval = computeRasterPixelDiff(spec, viewMode, envelope, currentDeg);
+  let currentEval = computeRasterPixelDiff(spec, viewMode, envelope, currentDeg, occtMesh);
   const initialIou = currentEval.pixelIou;
 
   const iterations: OptimizerIteration[] = [
@@ -351,8 +474,8 @@ export function runClosedLoopOptimizer(
       guard++;
       const minusDeg = Number((currentDeg - step).toFixed(3));
       const plusDeg = Number((currentDeg + step).toFixed(3));
-      const evalMinus = computeRasterPixelDiff(spec, viewMode, envelope, minusDeg);
-      const evalPlus = computeRasterPixelDiff(spec, viewMode, envelope, plusDeg);
+      const evalMinus = computeRasterPixelDiff(spec, viewMode, envelope, minusDeg, occtMesh);
+      const evalPlus = computeRasterPixelDiff(spec, viewMode, envelope, plusDeg, occtMesh);
 
       if (evalMinus.pixelIou > currentEval.pixelIou + 1e-4 && evalMinus.pixelIou >= evalPlus.pixelIou) {
         currentDeg = minusDeg;
@@ -382,7 +505,7 @@ export function runClosedLoopOptimizer(
 
   // Final snap to 0.00 if within 0.2 deg of exact Datum C lock
   if (Math.abs(currentDeg) <= 0.2 && Math.abs(currentDeg) > 0) {
-    const snapEval = computeRasterPixelDiff(spec, viewMode, envelope, 0);
+    const snapEval = computeRasterPixelDiff(spec, viewMode, envelope, 0, occtMesh);
     if (snapEval.pixelIou >= currentEval.pixelIou) {
       iterations.push({
         iteration: iter++,

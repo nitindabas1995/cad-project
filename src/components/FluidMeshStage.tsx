@@ -1,5 +1,17 @@
-import { useMemo, useState } from 'react';
-import { ArrowRight, CheckCircle2, Play, Pause, AlertTriangle } from 'lucide-react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  ArrowRight,
+  CheckCircle2,
+  Download,
+  Loader2,
+  Play,
+  Pause,
+  AlertTriangle,
+  Sparkles,
+  Upload,
+  Wand2,
+  X,
+} from 'lucide-react';
 import {
   generateAnsysPreprocessScript,
   generateComsolImportScript,
@@ -9,12 +21,24 @@ import {
   generateSu2Config,
 } from '../engine/exporters';
 import { runParametricDoeSweep } from '../engine/doeSweep';
+import { computeAxisymmetricMocReport } from '../engine/mocSolver';
+import {
+  generateSampleSolverExport,
+  parseExternalSolverResults,
+} from '../engine/solverFeedback';
 import {
   computeRadialAeroProfile,
   computeStructuralThermalFea,
   runMonteCarloYield,
 } from '../engine/structuralDfm';
-import type { OcctClientState } from '../engine/occtTypes';
+import { runExternalSolverPreflightAudit } from '../engine/externalSolverPreflight';
+import {
+  computeAsmeGciVerification,
+  generateGciThreeMeshStudyScript,
+} from '../engine/gciMeshConvergence';
+import type { CaeDefeatureTwinReport } from '../engine/caeDefeatureCompiler';
+import { apiFetchJson } from '../engine/safeFetch';
+import type { ExternalSolverReport, OcctClientState } from '../engine/occtTypes';
 import type {
   AeroThermalReport,
   ExtractedBlueprintSpec,
@@ -25,7 +49,6 @@ import type {
 } from '../engine/types';
 import {
   CadViewport3D,
-  type FieldColormapMode,
   type ViewportDomainMode,
 } from './CadViewport3D';
 
@@ -35,9 +58,12 @@ interface FluidMeshStageProps {
   meshConfig: MeshConfig;
   aeroReport: AeroThermalReport;
   occtState: OcctClientState;
+  externalSolverReport: ExternalSolverReport | null;
   onChangeMeshConfig: (next: MeshConfig) => void;
   onUpdateOperatingConditions: (patch: Partial<OperatingConditions>) => void;
   onApplyFeatureValue: (key: string, value: number) => void;
+  onLoadExternalSolverReport: (report: ExternalSolverReport | null) => void;
+  onApplySolverRedesign: (report: ExternalSolverReport) => void;
   onProceedToExport: () => void;
 }
 
@@ -47,21 +73,155 @@ export function FluidMeshStage({
   meshConfig,
   aeroReport,
   occtState,
+  externalSolverReport,
   onChangeMeshConfig,
   onUpdateOperatingConditions,
   onApplyFeatureValue,
+  onLoadExternalSolverReport,
+  onApplySolverRedesign,
   onProceedToExport,
 }: FluidMeshStageProps) {
-  const [domainMode, setDomainMode] = useState<ViewportDomainMode>('FLUID_CAVITY');
-  const [surfaceField, setSurfaceField] = useState<FieldColormapMode>('ALLOY');
+  const solverFileRef = useRef<HTMLInputElement | null>(null);
+  const isFlowPart = aeroReport.isFlowPart;
+  const hasVanes = aeroReport.hasVanes;
+  const isNozzleFlowPart =
+    isFlowPart && /nozzle|bell|laval|thruster/i.test(`${spec.partName} ${spec.cadProgram?.summary ?? ''}`);
+
+  const [domainMode, setDomainMode] = useState<ViewportDomainMode>(
+    isFlowPart ? 'FLUID_CAVITY' : 'HYBRID_CUTAWAY',
+  );
   const [showMeshOverlay, setShowMeshOverlay] = useState(true);
-  const [animateStreamlines, setAnimateStreamlines] = useState(true);
+  const [animateStreamlines, setAnimateStreamlines] = useState(isFlowPart);
   const [sectionCut, setSectionCut] = useState(0);
-  const [inspectorTab, setInspectorTab] = useState<'UQ' | 'FEA' | 'MC' | 'DOE' | 'SOLVER'>('SOLVER');
+  const [inspectorTab, setInspectorTab] = useState<'SOLVER' | 'SCREENING' | 'FEEDBACK'>('SOLVER');
+  const [screeningSubTab, setScreeningSubTab] = useState<'STRESS' | 'AERO' | 'MOC' | 'DOE' | 'YIELD'>(
+    isFlowPart ? 'AERO' : 'STRESS',
+  );
+  const [solverUploadError, setSolverUploadError] = useState<string | null>(null);
+  const [ambientBar, setAmbientBar] = useState(1.013);
   const [mcSpecBandPct, setMcSpecBandPct] = useState(3.0);
   const [doeFeatureKey, setDoeFeatureKey] = useState<string>(
     spec.features[0]?.key ?? 'shroud_od',
   );
+  const [defeatureLoading, setDefeatureLoading] = useState(false);
+  const [defeatureError, setDefeatureError] = useState<string | null>(null);
+  const [defeatureReport, setDefeatureReport] = useState<CaeDefeatureTwinReport | null>(null);
+  const [gciQuantity, setGciQuantity] = useState('Peak Von Mises Stress');
+  const [gciUnit, setGciUnit] = useState('MPa');
+  const [gciCoarse, setGciCoarse] = useState('248.4');
+  const [gciMedium, setGciMedium] = useState('258.1');
+  const [gciFine, setGciFine] = useState('262.9');
+  const [gciRatio, setGciRatio] = useState('1.414');
+
+  useEffect(() => {
+    setDomainMode(isFlowPart ? 'FLUID_CAVITY' : 'HYBRID_CUTAWAY');
+    setAnimateStreamlines(isFlowPart);
+    setScreeningSubTab(isFlowPart ? 'AERO' : 'STRESS');
+    setDoeFeatureKey(spec.features[0]?.key ?? 'shroud_od');
+    setDefeatureReport(null);
+    setDefeatureError(null);
+  }, [spec.id, isFlowPart, spec.features]);
+
+  async function handleCompileCaeDefeatureTwin() {
+    if (defeatureLoading) return;
+    setDefeatureLoading(true);
+    setDefeatureError(null);
+    try {
+      const data = await apiFetchJson<{ report: CaeDefeatureTwinReport }>(
+        '/api/cae-defeature-twin',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            spec,
+            envelope,
+            options: { maxFilletRadiusMm: 2.5, maxChamferMm: 2.5, suppressKeyways: true },
+          }),
+        },
+      );
+      setDefeatureReport(data.report);
+    } catch (err) {
+      setDefeatureError(
+        err instanceof Error ? err.message : 'Dual-Twin CAE defeature compilation failed.',
+      );
+    } finally {
+      setDefeatureLoading(false);
+    }
+  }
+
+  function handleDownloadDefeaturedStep() {
+    if (!defeatureReport?.defeaturedStepText) return;
+    const blob = new Blob([defeatureReport.defeaturedStepText], { type: 'application/step' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${spec.partNumber}_CAE_DEFEATURED.step`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  }
+
+  function handleDownloadGciStudyScript() {
+    const scriptText = generateGciThreeMeshStudyScript(
+      spec,
+      meshConfig,
+      aeroReport,
+      occtState.audit ?? null,
+      Number(gciRatio) || 1.4142,
+    );
+    const blob = new Blob([scriptText], { type: 'text/x-shellscript' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${spec.partNumber}_gci_3mesh_study.sh`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  }
+
+  async function handleSolverResultUpload(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setSolverUploadError(null);
+    try {
+      const text = await file.text();
+      const report = parseExternalSolverResults(
+        text,
+        file.name,
+        spec,
+        occtState.audit?.faceCatalog,
+      );
+      onLoadExternalSolverReport(report);
+      setDomainMode('HYBRID_CUTAWAY');
+    } catch (err) {
+      setSolverUploadError(
+        err instanceof Error ? err.message : 'Unable to parse external solver CSV/VTK/VTU/FRD.',
+      );
+    } finally {
+      if (solverFileRef.current) solverFileRef.current.value = '';
+    }
+  }
+
+  function handleLoadSampleSolver(
+    preset: 'ANSYS_STRESS' | 'FLUENT_SEPARATION' | 'LSDYNA_STRAIN' | 'CALCULIX_FRD' | 'OPENFOAM_VTU',
+  ) {
+    setSolverUploadError(null);
+    const { fileName, content } = generateSampleSolverExport(
+      spec,
+      preset,
+      occtState.audit?.faceCatalog,
+    );
+    const report = parseExternalSolverResults(
+      content,
+      fileName,
+      spec,
+      occtState.audit?.faceCatalog,
+    );
+    onLoadExternalSolverReport(report);
+    setDomainMode('HYBRID_CUTAWAY');
+  }
 
   const feaReport = useMemo(
     () => computeStructuralThermalFea(spec, envelope),
@@ -78,6 +238,33 @@ export function FluidMeshStage({
   const doeReport = useMemo(
     () => runParametricDoeSweep(spec, doeFeatureKey, meshConfig, 7),
     [spec, doeFeatureKey, meshConfig],
+  );
+  const mocReport = useMemo(
+    () => computeAxisymmetricMocReport(spec, envelope, ambientBar),
+    [spec, envelope, ambientBar],
+  );
+  const preflightReport = useMemo(
+    () =>
+      runExternalSolverPreflightAudit({
+        spec,
+        meshConfig,
+        aero: aeroReport,
+        occtAudit: occtState.audit ?? null,
+        envelope,
+      }),
+    [spec, meshConfig, aeroReport, occtState.audit, envelope],
+  );
+  const gciReport = useMemo(
+    () =>
+      computeAsmeGciVerification({
+        quantityLabel: gciQuantity,
+        unit: gciUnit,
+        phiCoarse: Number(gciCoarse),
+        phiMedium: Number(gciMedium),
+        phiFine: Number(gciFine),
+        r21: Number(gciRatio) || 1.4142,
+      }),
+    [gciQuantity, gciUnit, gciCoarse, gciMedium, gciFine, gciRatio],
   );
 
   const solverPreview =
@@ -122,17 +309,28 @@ export function FluidMeshStage({
         <section className="p-4 space-y-3">
           <div className="flex items-center justify-between">
             <h2 className="text-xs font-semibold text-[#CBD5E1]">
-              CAE Pre-Processor &amp; Fluid Domain
+              {isFlowPart ? 'CAE Pre-Processor & Fluid Domain' : 'Structural & Thermal FEA Prep'}
             </h2>
             <span className="text-[11px] font-mono text-cyan-400 tabular-nums">
-              {occtState.audit
+              {isFlowPart && occtState.audit
                 ? `OCCT ${occtState.audit.fluidVolumeCm3.toFixed(1)} cm³`
-                : 'B-Rep Prep'}
+                : occtState.audit
+                  ? `OCCT ${occtState.audit.volumeCm3.toFixed(1)} cm³`
+                  : 'B-Rep Prep'}
             </span>
           </div>
-          <p className="text-[10.5px] leading-snug text-[#8E9BB0] bg-[#0B101C] border border-[#1E2636] rounded px-2.5 py-2">
-            Prepares watertight AP242 B-Rep, Named Selections &amp; y+ mesh sizing for external 3D solvers (<span className="text-[#CBD5E1]">ANSYS, COMSOL, LS-DYNA, OpenFOAM</span>). In-app metrics are 1D pre-solve sanity checks.
-          </p>
+          {!isFlowPart ? (
+            <p
+              data-testid="mechanical-part-cae-banner"
+              className="text-[10.5px] leading-snug text-amber-200 bg-amber-500/10 border border-amber-500/35 rounded px-2.5 py-2"
+            >
+              Mechanical Part Mode — Prepares watertight AP242 B-Rep &amp; Structural/Thermal Named Selections for <span className="font-semibold">ANSYS Mechanical, COMSOL &amp; LS-DYNA</span>. Internal CFD streamlines &amp; vane screening are disabled.
+            </p>
+          ) : (
+            <p className="text-[10.5px] leading-snug text-[#8E9BB0] bg-[#0B101C] border border-[#1E2636] rounded px-2.5 py-2">
+              Prepares watertight AP242 B-Rep, Named Selections &amp; y+ mesh sizing for external 3D solvers (<span className="text-[#CBD5E1]">ANSYS, COMSOL, LS-DYNA, OpenFOAM</span>). In-app numbers are 1D pre-solve sanity checks.
+            </p>
+          )}
           {occtState.audit && (
             <div
               data-testid="brep-meshability-audit"
@@ -157,96 +355,69 @@ export function FluidMeshStage({
             </div>
           )}
 
-          <div className="grid grid-cols-2 gap-1.5" role="group" aria-label="Domain view mode">
-            <button
-              type="button"
-              onClick={() => setDomainMode('FLUID_CAVITY')}
-              className={`py-1.5 px-2 rounded text-xs font-medium border whitespace-nowrap transition-colors ${
-                domainMode === 'FLUID_CAVITY'
-                  ? 'bg-cyan-500/20 border-cyan-500/50 text-cyan-300'
-                  : 'bg-[#0A0D14] border-[#1E2636] text-[#94A3B8] hover:text-[#E8EDF5]'
-              }`}
-            >
-              Negative Fluid
-            </button>
-            <button
-              type="button"
-              onClick={() => setDomainMode('HYBRID_CUTAWAY')}
-              className={`py-1.5 px-2 rounded text-xs font-medium border whitespace-nowrap transition-colors ${
-                domainMode === 'HYBRID_CUTAWAY'
-                  ? 'bg-cyan-500/20 border-cyan-500/50 text-cyan-300'
-                  : 'bg-[#0A0D14] border-[#1E2636] text-[#94A3B8] hover:text-[#E8EDF5]'
-              }`}
-            >
-              Solid + Fluid
-            </button>
-          </div>
-
-          {/* 3D Surface Field Colormap Mode */}
-          <div className="space-y-1">
-            <span className="text-[11px] text-[#8E9BB0]">3D Wall Field Overlay</span>
-            <div className="grid grid-cols-4 gap-1 p-1 rounded bg-[#0A0D14] border border-[#1E2636]">
-              {(
-                [
-                  { id: 'ALLOY', label: 'Off' },
-                  { id: 'PRESSURE', label: 'Press' },
-                  { id: 'TEMP', label: 'Temp' },
-                  { id: 'STRESS', label: 'Stress' },
-                ] as { id: FieldColormapMode; label: string }[]
-              ).map((f) => (
+          {isFlowPart && (
+            <>
+              <div className="grid grid-cols-2 gap-1.5" role="group" aria-label="Domain view mode">
                 <button
-                  key={f.id}
                   type="button"
-                  onClick={() => {
-                    setSurfaceField(f.id);
-                    if (f.id !== 'ALLOY') setDomainMode('HYBRID_CUTAWAY');
-                  }}
-                  className={`py-1 text-[10px] font-mono rounded whitespace-nowrap transition-colors ${
-                    surfaceField === f.id
-                      ? 'bg-cyan-500/20 text-cyan-300 border border-cyan-500/40'
-                      : 'text-[#8E9BB0] hover:text-[#E8EDF5]'
+                  onClick={() => setDomainMode('FLUID_CAVITY')}
+                  className={`py-1.5 px-2 rounded text-xs font-medium border whitespace-nowrap transition-colors ${
+                    domainMode === 'FLUID_CAVITY'
+                      ? 'bg-cyan-500/20 border-cyan-500/50 text-cyan-300'
+                      : 'bg-[#0A0D14] border-[#1E2636] text-[#94A3B8] hover:text-[#E8EDF5]'
                   }`}
                 >
-                  {f.label}
+                  Negative Fluid
                 </button>
-              ))}
-            </div>
-          </div>
+                <button
+                  type="button"
+                  onClick={() => setDomainMode('HYBRID_CUTAWAY')}
+                  className={`py-1.5 px-2 rounded text-xs font-medium border whitespace-nowrap transition-colors ${
+                    domainMode === 'HYBRID_CUTAWAY'
+                      ? 'bg-cyan-500/20 border-cyan-500/50 text-cyan-300'
+                      : 'bg-[#0A0D14] border-[#1E2636] text-[#94A3B8] hover:text-[#E8EDF5]'
+                  }`}
+                >
+                  Solid + Fluid
+                </button>
+              </div>
 
-          <div className="flex items-center justify-between gap-2 pt-0.5">
-            <label className="flex items-center gap-2 text-xs text-[#CBD5E1] cursor-pointer">
-              <input
-                type="checkbox"
-                checked={showMeshOverlay}
-                onChange={(e) => setShowMeshOverlay(e.target.checked)}
-                className="accent-cyan-500 w-4 h-4 rounded"
-              />
-              <span>Gmsh Surface Mesh</span>
-            </label>
+              <div className="flex items-center justify-between gap-2 pt-0.5">
+                <label className="flex items-center gap-2 text-xs text-[#CBD5E1] cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={showMeshOverlay}
+                    onChange={(e) => setShowMeshOverlay(e.target.checked)}
+                    className="accent-cyan-500 w-4 h-4 rounded"
+                  />
+                  <span>Gmsh Surface Mesh</span>
+                </label>
 
-            <button
-              type="button"
-              onClick={() => setAnimateStreamlines((s) => !s)}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded text-[11px] font-medium bg-[#182133] border border-[#2A3852] text-[#E8EDF5] hover:bg-[#202C44] whitespace-nowrap shrink-0 transition-colors"
-            >
-              {animateStreamlines ? (
-                <>
-                  <Pause className="w-3 h-3 text-cyan-400" />
-                  <span>Pause Flow</span>
-                </>
-              ) : (
-                <>
-                  <Play className="w-3 h-3 text-cyan-400" />
-                  <span>Streamlines</span>
-                </>
-              )}
-            </button>
-          </div>
+                <button
+                  type="button"
+                  onClick={() => setAnimateStreamlines((s) => !s)}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded text-[11px] font-medium bg-[#182133] border border-[#2A3852] text-[#E8EDF5] hover:bg-[#202C44] whitespace-nowrap shrink-0 transition-colors"
+                >
+                  {animateStreamlines ? (
+                    <>
+                      <Pause className="w-3 h-3 text-cyan-400" />
+                      <span>Pause Flow</span>
+                    </>
+                  ) : (
+                    <>
+                      <Play className="w-3 h-3 text-cyan-400" />
+                      <span>Streamlines</span>
+                    </>
+                  )}
+                </button>
+              </div>
+            </>
+          )}
 
           <div className="space-y-1">
             <div className="flex items-center justify-between text-xs">
               <label htmlFor="fluid-section-cut" className="text-[#94A3B8]">
-                Cavity Section Cutaway
+                {isFlowPart ? 'Cavity Section Cutaway' : 'Solid Section Cutaway'}
               </label>
               <span className="font-mono tabular-nums text-[#E8EDF5]">
                 {sectionCut}%
@@ -297,74 +468,80 @@ export function FluidMeshStage({
             ))}
           </div>
 
-          <div className="space-y-1.5">
-            <div className="flex items-center justify-between text-xs">
-              <label htmlFor="bl-layers" className="text-[#94A3B8]">
-                Prism Inflation Layers
-              </label>
-              <span className="font-mono tabular-nums text-[#E8EDF5]">
-                {meshConfig.boundaryLayers}
-              </span>
-            </div>
-            <input
-              id="bl-layers"
-              type="range"
-              min={3}
-              max={12}
-              step={1}
-              value={meshConfig.boundaryLayers}
-              onChange={(e) =>
-                onChangeMeshConfig({
-                  ...meshConfig,
-                  boundaryLayers: Number(e.target.value),
-                })
-              }
-              className="w-full accent-cyan-500"
-            />
-          </div>
+          {isFlowPart && (
+            <>
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between text-xs">
+                  <label htmlFor="bl-layers" className="text-[#94A3B8]">
+                    Prism Inflation Layers
+                  </label>
+                  <span className="font-mono tabular-nums text-[#E8EDF5]">
+                    {meshConfig.boundaryLayers}
+                  </span>
+                </div>
+                <input
+                  id="bl-layers"
+                  type="range"
+                  min={3}
+                  max={12}
+                  step={1}
+                  value={meshConfig.boundaryLayers}
+                  onChange={(e) =>
+                    onChangeMeshConfig({
+                      ...meshConfig,
+                      boundaryLayers: Number(e.target.value),
+                    })
+                  }
+                  className="w-full accent-cyan-500"
+                />
+              </div>
 
-          <div className="space-y-1.5">
-            <div className="flex items-center justify-between text-xs">
-              <label htmlFor="target-yplus" className="text-[#94A3B8]">
-                Target Wall y+
-              </label>
-              <span className="font-mono tabular-nums text-[#E8EDF5]">
-                {meshConfig.targetYPlus} (Δy₁ {aeroReport.nominal.firstCellHeightUm} µm)
-              </span>
-            </div>
-            <input
-              id="target-yplus"
-              type="range"
-              min={1}
-              max={60}
-              step={1}
-              value={meshConfig.targetYPlus}
-              onChange={(e) =>
-                onChangeMeshConfig({
-                  ...meshConfig,
-                  targetYPlus: Number(e.target.value),
-                })
-              }
-              className="w-full accent-cyan-500"
-            />
-          </div>
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between text-xs">
+                  <label htmlFor="target-yplus" className="text-[#94A3B8]">
+                    Target Wall y+
+                  </label>
+                  <span className="font-mono tabular-nums text-[#E8EDF5]">
+                    {meshConfig.targetYPlus} (Δy₁ {aeroReport.nominal.firstCellHeightUm} µm)
+                  </span>
+                </div>
+                <input
+                  id="target-yplus"
+                  type="range"
+                  min={1}
+                  max={60}
+                  step={1}
+                  value={meshConfig.targetYPlus}
+                  onChange={(e) =>
+                    onChangeMeshConfig({
+                      ...meshConfig,
+                      targetYPlus: Number(e.target.value),
+                    })
+                  }
+                  className="w-full accent-cyan-500"
+                />
+              </div>
+            </>
+          )}
         </section>
 
         {/* Title-Block Operating Conditions */}
         <section className="p-4 flex-1 space-y-2.5">
           <div className="flex items-center justify-between">
             <h2 className="text-xs font-semibold text-[#CBD5E1]">
-              Operating Conditions
+              {isFlowPart ? 'Operating Conditions' : 'Thermal & Load Environment'}
             </h2>
             <span className="text-[11px] font-mono text-[#64748B]">
-              {spec.operatingConditions.fluidMedium}
+              {isFlowPart ? spec.operatingConditions.fluidMedium : spec.material.split(' ')[0]}
             </span>
           </div>
 
           <div className="space-y-2 text-xs">
             <div className="space-y-1">
               <div className="flex justify-between">
-                <label htmlFor="op-temp" className="text-[#94A3B8]">Inlet Temp</label>
+                <label htmlFor="op-temp" className="text-[#94A3B8]">
+                  {isFlowPart ? 'Inlet Temp' : 'Operating Temp'}
+                </label>
                 <span className="font-mono tabular-nums text-[#E8EDF5]">
                   {spec.operatingConditions.inletTempK} K
                 </span>
@@ -383,47 +560,51 @@ export function FluidMeshStage({
               />
             </div>
 
-            <div className="space-y-1">
-              <div className="flex justify-between">
-                <label htmlFor="op-press" className="text-[#94A3B8]">Design Pressure</label>
-                <span className="font-mono tabular-nums text-[#E8EDF5]">
-                  {spec.operatingConditions.designPressureBar.toFixed(1)} bar
-                </span>
-              </div>
-              <input
-                id="op-press"
-                type="range"
-                min={2}
-                max={80}
-                step={0.5}
-                value={spec.operatingConditions.designPressureBar}
-                onChange={(e) =>
-                  onUpdateOperatingConditions({ designPressureBar: Number(e.target.value) })
-                }
-                className="w-full accent-cyan-500"
-              />
-            </div>
+            {isFlowPart && (
+              <>
+                <div className="space-y-1">
+                  <div className="flex justify-between">
+                    <label htmlFor="op-press" className="text-[#94A3B8]">Design Pressure</label>
+                    <span className="font-mono tabular-nums text-[#E8EDF5]">
+                      {spec.operatingConditions.designPressureBar.toFixed(1)} bar
+                    </span>
+                  </div>
+                  <input
+                    id="op-press"
+                    type="range"
+                    min={2}
+                    max={80}
+                    step={0.5}
+                    value={spec.operatingConditions.designPressureBar}
+                    onChange={(e) =>
+                      onUpdateOperatingConditions({ designPressureBar: Number(e.target.value) })
+                    }
+                    className="w-full accent-cyan-500"
+                  />
+                </div>
 
-            <div className="space-y-1">
-              <div className="flex justify-between">
-                <label htmlFor="op-mdot" className="text-[#94A3B8]">Mass Flow Rate</label>
-                <span className="font-mono tabular-nums text-[#E8EDF5]">
-                  {spec.operatingConditions.massFlowKgS.toFixed(2)} kg/s
-                </span>
-              </div>
-              <input
-                id="op-mdot"
-                type="range"
-                min={0.1}
-                max={3.5}
-                step={0.05}
-                value={spec.operatingConditions.massFlowKgS}
-                onChange={(e) =>
-                  onUpdateOperatingConditions({ massFlowKgS: Number(e.target.value) })
-                }
-                className="w-full accent-cyan-500"
-              />
-            </div>
+                <div className="space-y-1">
+                  <div className="flex justify-between">
+                    <label htmlFor="op-mdot" className="text-[#94A3B8]">Mass Flow Rate</label>
+                    <span className="font-mono tabular-nums text-[#E8EDF5]">
+                      {spec.operatingConditions.massFlowKgS.toFixed(2)} kg/s
+                    </span>
+                  </div>
+                  <input
+                    id="op-mdot"
+                    type="range"
+                    min={0.1}
+                    max={3.5}
+                    step={0.05}
+                    value={spec.operatingConditions.massFlowKgS}
+                    onChange={(e) =>
+                      onUpdateOperatingConditions({ massFlowKgS: Number(e.target.value) })
+                    }
+                    className="w-full accent-cyan-500"
+                  />
+                </div>
+              </>
+            )}
           </div>
 
           <div className="pt-2">
@@ -439,37 +620,36 @@ export function FluidMeshStage({
         </section>
       </aside>
 
-      {/* CENTER: 3D Extracted Fluid Cavity & Streamline Viewport */}
+      {/* CENTER: 3D Extracted Fluid Cavity / Structural Solid Viewport */}
       <main className="flex-1 min-w-0 min-h-[380px] flex flex-col">
         <CadViewport3D
           spec={spec}
           envelope={envelope}
-          domainMode={domainMode}
+          domainMode={isFlowPart ? domainMode : 'SOLID'}
           displayMode="SHADED"
-          fieldMode={surfaceField}
+          fieldMode="ALLOY"
           showDatums={false}
           sectionCutPercent={sectionCut}
-          showMeshOverlay={showMeshOverlay}
+          showMeshOverlay={isFlowPart && showMeshOverlay}
           meshDensity={meshConfig.density}
-          animateStreamlines={animateStreamlines}
+          animateStreamlines={isFlowPart && animateStreamlines}
           occtState={occtState}
+          solverHotspots={externalSolverReport?.hotspots}
         />
       </main>
 
-      {/* RIGHT INSPECTOR: 4 Single-Line Tabs [UQ & Mesh] | [FEA & Profile] | [Monte Carlo] | [CFD Files] */}
+      {/* RIGHT INSPECTOR: 3 Clean Tabs [Solver Setup] | [1D Screening] | [Solver Feedback] */}
       <aside className="w-full lg:w-[390px] shrink-0 bg-[#111622] border-t lg:border-t-0 lg:border-l border-[#1E2636] flex flex-col overflow-hidden">
         <div
-          className="h-10 shrink-0 px-2 border-b border-[#1E2636] flex items-center gap-1 bg-[#0D111A] overflow-x-auto"
+          className="h-10 shrink-0 px-2 border-b border-[#1E2636] flex items-center gap-1 bg-[#0D111A]"
           role="tablist"
-          aria-label="Aero-thermal and structural analysis tabs"
+          aria-label="CAE pre-processing and screening tabs"
         >
           {(
             [
-              { id: 'SOLVER', label: 'Solver' },
-              { id: 'DOE', label: 'DOE Pareto' },
-              { id: 'UQ', label: '1D Sizing' },
-              { id: 'FEA', label: '1D Stress' },
-              { id: 'MC', label: 'Yield Cpk' },
+              { id: 'SOLVER', label: 'Solver Setup' },
+              { id: 'SCREENING', label: '1D Screening' },
+              { id: 'FEEDBACK', label: 'Solver Feedback' },
             ] as const
           ).map((t) => (
             <button
@@ -479,7 +659,7 @@ export function FluidMeshStage({
               aria-selected={inspectorTab === t.id}
               data-testid={`fluid-tab-${t.id.toLowerCase()}`}
               onClick={() => setInspectorTab(t.id)}
-              className={`px-2 py-1.5 rounded text-[11px] font-medium whitespace-nowrap shrink-0 transition-colors ${
+              className={`flex-1 px-2 py-1.5 rounded text-[11px] font-medium whitespace-nowrap transition-colors ${
                 inspectorTab === t.id
                   ? 'bg-[#1A2233] text-cyan-300'
                   : 'text-[#8E9BB0] hover:text-[#E8EDF5]'
@@ -491,7 +671,619 @@ export function FluidMeshStage({
         </div>
 
         <div className="flex-1 overflow-y-auto p-4 space-y-5">
-          {inspectorTab === 'UQ' && (
+          {inspectorTab === 'SCREENING' && (
+            <div className="space-y-4">
+              {/* Part-Aware Sub-Selector inside 1D Screening */}
+              <div className="flex flex-wrap gap-1 p-1 rounded bg-[#0A0D14] border border-[#1E2636]">
+                {(
+                  [
+                    { id: 'STRESS', label: 'Stress / Thermal', show: true },
+                    { id: 'AERO', label: 'Aero UQ', show: isFlowPart },
+                    { id: 'MOC', label: '2D MOC', show: isNozzleFlowPart },
+                    { id: 'DOE', label: 'DOE Pareto', show: true },
+                    { id: 'YIELD', label: 'MC Yield', show: isFlowPart },
+                  ] as const
+                )
+                  .filter((item) => item.show)
+                  .map((sub) => (
+                    <button
+                      key={sub.id}
+                      type="button"
+                      data-testid={`screening-sub-${sub.id.toLowerCase()}`}
+                      onClick={() => setScreeningSubTab(sub.id)}
+                      className={`flex-1 py-1 px-2 rounded text-[10.5px] font-mono whitespace-nowrap transition-colors ${
+                        screeningSubTab === sub.id
+                          ? 'bg-cyan-500/20 text-cyan-300 border border-cyan-500/40'
+                          : 'text-[#8E9BB0] hover:text-[#E8EDF5]'
+                      }`}
+                    >
+                      {sub.label}
+                    </button>
+                  ))}
+              </div>
+            </div>
+          )}
+
+          {inspectorTab === 'SCREENING' && screeningSubTab === 'MOC' && isNozzleFlowPart && (
+            <div className="space-y-4" data-testid="moc-contour-panel">
+              <div className="flex items-center justify-between">
+                <h3 className="text-xs font-semibold text-[#E8EDF5]">
+                  2D Axisymmetric MOC Flow Solver
+                </h3>
+                <span className="text-[10px] font-mono text-cyan-400">
+                  γ = {mocReport.gamma} · {mocReport.chokedFlow ? 'CHOKED' : 'SUBSONIC'}
+                </span>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2 text-[11px] font-mono tabular-nums">
+                <div className="p-2 rounded bg-[#0A0D14] border border-[#1E2636]">
+                  <div className="text-[10px] text-[#8E9BB0]">Exit Mach (Me)</div>
+                  <div className="text-sm font-semibold text-cyan-300">
+                    M {mocReport.exitMach.toFixed(2)}
+                  </div>
+                  <div className="text-[9.5px] text-[#64748B]">
+                    ε = {mocReport.areaExpansionRatio}:1
+                  </div>
+                </div>
+                <div className="p-2 rounded bg-[#0A0D14] border border-[#1E2636]">
+                  <div className="text-[10px] text-[#8E9BB0]">Thrust Coeff (Cf)</div>
+                  <div className="text-sm font-semibold text-emerald-300">
+                    {mocReport.thrustCoeffCf.toFixed(3)}
+                  </div>
+                  <div className="text-[9.5px] text-[#64748B]">
+                    Pe = {mocReport.exitPressureBar.toFixed(2)} bar
+                  </div>
+                </div>
+              </div>
+
+              {/* Ambient Back-Pressure Control (Sea-Level vs High Altitude) */}
+              <div className="p-2.5 rounded bg-[#0A0D14] border border-[#1E2636] space-y-1.5">
+                <div className="flex items-center justify-between text-[11px]">
+                  <span className="text-[#CBD5E1]">Ambient Back-Pressure (Pa)</span>
+                  <span className="font-mono text-amber-300 tabular-nums">
+                    {ambientBar.toFixed(2)} bar
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={0.05}
+                  max={2.0}
+                  step={0.05}
+                  value={ambientBar}
+                  onChange={(e) => setAmbientBar(Number(e.target.value))}
+                  className="w-full accent-cyan-400"
+                />
+                <div className="flex items-center justify-between text-[10px] font-mono">
+                  <span className="text-[#8E9BB0]">
+                    Summerfield Pe/Pa = {mocReport.summerfieldRatioPePa.toFixed(2)}
+                  </span>
+                  <span
+                    className={
+                      mocReport.separationRisk === 'NO_SEPARATION'
+                        ? 'text-emerald-400 font-semibold'
+                        : mocReport.separationRisk === 'OVEREXPANDED_WARNING'
+                          ? 'text-amber-300 font-semibold'
+                          : 'text-rose-400 font-semibold'
+                    }
+                  >
+                    {mocReport.separationRisk}
+                  </span>
+                </div>
+              </div>
+
+              {/* 2D Axisymmetric Mach Contour + C+/C- Characteristic Web SVG */}
+              {(() => {
+                const maxZ = Math.max(1, mocReport.stations[mocReport.stations.length - 1]?.zMm ?? 50);
+                const maxR = Math.max(5, ...mocReport.stations.map((s) => s.wallRadiusMm));
+                const W = 336;
+                const H = 166;
+                const cy = H / 2;
+                const mapX = (z: number) => 18 + (z / maxZ) * (W - 36);
+                const mapY = (r: number) => cy - (r / maxR) * (H * 0.37);
+                const mapYBot = (r: number) => cy + (r / maxR) * (H * 0.37);
+
+                const machColor = (m: number) => {
+                  if (m < 0.6) return '#1D4ED8';
+                  if (m < 0.98) return '#0891B2';
+                  if (m < 1.35) return '#10B981';
+                  if (m < 2.1) return '#F59E0B';
+                  return '#EF4444';
+                };
+
+                const upperWall = mocReport.stations
+                  .map((s) => `${mapX(s.zMm).toFixed(1)},${mapY(s.wallRadiusMm).toFixed(1)}`)
+                  .join(' ');
+                const lowerWall = mocReport.stations
+                  .map((s) => `${mapX(s.zMm).toFixed(1)},${mapYBot(s.wallRadiusMm).toFixed(1)}`)
+                  .join(' ');
+
+                return (
+                  <div className="rounded bg-[#070B12] border border-[#1E2636] p-2 space-y-1.5">
+                    <div className="flex items-center justify-between text-[10px] font-mono text-[#8E9BB0]">
+                      <span>Mach Field M(z,r) &amp; C+/C− Web</span>
+                      <span className="text-emerald-300">
+                        {mocReport.characteristics.length} Mach lines
+                      </span>
+                    </div>
+                    <svg viewBox={`0 0 ${W} ${H}`} className="w-full h-40">
+                      {/* Mach-colored axial ribbon slices */}
+                      {mocReport.stations.slice(0, -1).map((s, idx) => {
+                        const nxt = mocReport.stations[idx + 1];
+                        const pts = [
+                          `${mapX(s.zMm).toFixed(1)},${mapY(s.wallRadiusMm).toFixed(1)}`,
+                          `${mapX(nxt.zMm).toFixed(1)},${mapY(nxt.wallRadiusMm).toFixed(1)}`,
+                          `${mapX(nxt.zMm).toFixed(1)},${mapYBot(nxt.wallRadiusMm).toFixed(1)}`,
+                          `${mapX(s.zMm).toFixed(1)},${mapYBot(s.wallRadiusMm).toFixed(1)}`,
+                        ].join(' ');
+                        return (
+                          <polygon
+                            key={`rib-${idx}`}
+                            points={pts}
+                            fill={machColor((s.machCenterline + nxt.machCenterline) / 2)}
+                            fillOpacity={0.34}
+                          />
+                        );
+                      })}
+                      {/* Axis centerline */}
+                      <line
+                        x1="12"
+                        y1={cy}
+                        x2={W - 12}
+                        y2={cy}
+                        stroke="#475569"
+                        strokeDasharray="5 3"
+                        strokeWidth="0.9"
+                      />
+                      {/* C+ and C- Characteristic Mach Web (Upper & Mirrored Lower) */}
+                      {mocReport.characteristics.map((ch, idx) => {
+                        const upPts = ch.points
+                          .map(([z, r]) => `${mapX(z).toFixed(1)},${mapY(r).toFixed(1)}`)
+                          .join(' ');
+                        const loPts = ch.points
+                          .map(([z, r]) => `${mapX(z).toFixed(1)},${mapYBot(r).toFixed(1)}`)
+                          .join(' ');
+                        const stroke = ch.family === 'C_PLUS' ? '#34D399' : '#FBBF24';
+                        return (
+                          <g key={`ch-${idx}`}>
+                            <polyline points={upPts} fill="none" stroke={stroke} strokeWidth="1" strokeOpacity="0.85" />
+                            <polyline points={loPts} fill="none" stroke={stroke} strokeWidth="1" strokeOpacity="0.55" />
+                          </g>
+                        );
+                      })}
+                      {/* Nozzle / Passage Walls */}
+                      <polyline points={upperWall} fill="none" stroke="#E2E8F0" strokeWidth="2" />
+                      <polyline points={lowerWall} fill="none" stroke="#E2E8F0" strokeWidth="2" />
+                      <text x="18" y="14" fill="#94A3B8" fontSize="8.5" fontFamily="monospace">
+                        Inlet (P0={mocReport.stagnationPressureBar} bar)
+                      </text>
+                      <text x={W - 18} y="14" textAnchor="end" fill="#FBBF24" fontSize="8.5" fontFamily="monospace">
+                        Exit M={mocReport.exitMach.toFixed(2)}
+                      </text>
+                    </svg>
+                    <div className="flex items-center justify-between text-[9.5px] font-mono text-[#8E9BB0]">
+                      <span className="text-blue-400">Subsonic</span>
+                      <span className="text-emerald-400">Sonic M=1 (C+)</span>
+                      <span className="text-amber-300">Supersonic (C−)</span>
+                      <span className="text-rose-400">M &gt; 2.1</span>
+                    </div>
+                  </div>
+                );
+              })()}
+
+              {/* Wall Static Pressure & Mach Station Table */}
+              <div className="rounded bg-[#0A0D14] border border-[#1E2636] overflow-hidden">
+                <table className="w-full text-[10px] font-mono tabular-nums">
+                  <thead className="bg-[#0D1320] text-[#8E9BB0]">
+                    <tr>
+                      <th className="py-1.5 px-2 text-left">z (mm)</th>
+                      <th className="py-1.5 px-2 text-right">R (mm)</th>
+                      <th className="py-1.5 px-2 text-right">Mach</th>
+                      <th className="py-1.5 px-2 text-right">P (bar)</th>
+                      <th className="py-1.5 px-2 text-right">T (K)</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#182030] text-[#CBD5E1]">
+                    {mocReport.stations
+                      .filter((_, i) => i === 0 || i === 7 || i === 12 || i === 18 || i === mocReport.stations.length - 1)
+                      .map((st) => (
+                        <tr key={st.zMm}>
+                          <td className="py-1 px-2">{st.zMm.toFixed(1)}</td>
+                          <td className="py-1 px-2 text-right">{st.wallRadiusMm.toFixed(1)}</td>
+                          <td className="py-1 px-2 text-right text-cyan-300">{st.machCenterline.toFixed(2)}</td>
+                          <td className="py-1 px-2 text-right">{st.staticPressureBar.toFixed(2)}</td>
+                          <td className="py-1 px-2 text-right text-amber-300">{st.staticTempK.toFixed(0)}</td>
+                        </tr>
+                      ))}
+                  </tbody>
+                </table>
+              </div>
+
+              <p className="text-[10px] leading-snug text-[#8E9BB0] bg-[#0B101C] border border-[#1E2636] rounded p-2">
+                {mocReport.solverScopeNote}
+              </p>
+            </div>
+          )}
+          {inspectorTab === 'FEEDBACK' && (
+            <div className="space-y-4" data-testid="solver-feedback-panel">
+              <div className="space-y-2">
+                <div className="flex items-center justify-between">
+                  <h3 className="text-xs font-semibold text-[#E8EDF5]">
+                    External Solver Results Feedback Loop
+                  </h3>
+                  <span className="text-[10px] font-mono text-cyan-400">
+                    .FRD / .VTU / .VTK / .CSV
+                  </span>
+                </div>
+                <p className="text-[11px] leading-snug text-[#94A3B8] bg-[#0B101C] border border-[#1E2636] rounded p-2.5">
+                  Run true 3D CFD/FEM externally in <span className="text-[#E8EDF5] font-medium">OpenFOAM, CalculiX, ANSYS Mechanical/Fluent, COMSOL, or LS-DYNA</span> — then drop nodal results here to project hotspots onto exact OCCT B-Rep Faces + Semantic DNA and auto-mutate parameters.
+                </p>
+
+                <input
+                  ref={solverFileRef}
+                  type="file"
+                  accept=".csv,.txt,.vtk,.vtu,.frd"
+                  onChange={handleSolverResultUpload}
+                  className="hidden"
+                />
+                <button
+                  type="button"
+                  data-testid="btn-upload-solver-results"
+                  onClick={() => solverFileRef.current?.click()}
+                  className="w-full py-2 px-3 rounded bg-[#152035] hover:bg-[#1C2A45] border border-cyan-500/40 text-cyan-200 text-xs font-medium inline-flex items-center justify-center gap-2 transition-colors"
+                >
+                  <Upload className="w-3.5 h-3.5 text-cyan-400" />
+                  <span>Import External Results (.FRD / .VTU / .VTK / .CSV)</span>
+                </button>
+
+                <div className="space-y-1">
+                  <div className="text-[10px] font-mono text-[#64748B]">
+                    Or load a face-anchored external solver export:
+                  </div>
+                  <div className="grid grid-cols-3 gap-1">
+                    <button
+                      type="button"
+                      data-testid="sample-calculix-frd"
+                      onClick={() => handleLoadSampleSolver('CALCULIX_FRD')}
+                      className="py-1.5 px-1.5 rounded bg-[#0C101A] hover:bg-[#172136] border border-emerald-500/40 text-[10px] font-mono text-emerald-300 transition-colors"
+                    >
+                      CalculiX .frd
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="sample-openfoam-vtu"
+                      onClick={() => handleLoadSampleSolver('OPENFOAM_VTU')}
+                      className="py-1.5 px-1.5 rounded bg-[#0C101A] hover:bg-[#172136] border border-sky-500/40 text-[10px] font-mono text-sky-300 transition-colors"
+                    >
+                      OpenFOAM .vtu
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="sample-ansys-stress"
+                      onClick={() => handleLoadSampleSolver('ANSYS_STRESS')}
+                      className="py-1.5 px-1.5 rounded bg-[#0C101A] hover:bg-[#172136] border border-[#243047] text-[10px] font-mono text-amber-300 transition-colors"
+                    >
+                      ANSYS .csv
+                    </button>
+                  </div>
+                  <div className="grid grid-cols-2 gap-1">
+                    <button
+                      type="button"
+                      data-testid="sample-fluent-sep"
+                      onClick={() => handleLoadSampleSolver('FLUENT_SEPARATION')}
+                      className="py-1 px-1.5 rounded bg-[#0C101A] hover:bg-[#172136] border border-[#243047] text-[9.5px] font-mono text-cyan-300 transition-colors"
+                    >
+                      Fluent Separation .csv
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="sample-lsdyna-strain"
+                      onClick={() => handleLoadSampleSolver('LSDYNA_STRAIN')}
+                      className="py-1 px-1.5 rounded bg-[#0C101A] hover:bg-[#172136] border border-[#243047] text-[9.5px] font-mono text-rose-300 transition-colors"
+                    >
+                      LS-DYNA Strain .csv
+                    </button>
+                  </div>
+                </div>
+
+                {solverUploadError && (
+                  <p className="text-[11px] font-mono text-rose-400 bg-rose-500/10 border border-rose-500/30 rounded px-2.5 py-1.5">
+                    {solverUploadError}
+                  </p>
+                )}
+              </div>
+
+              {externalSolverReport && (
+                <div
+                  data-testid="solver-feedback-report"
+                  className="space-y-3 pt-2 border-t border-[#1E2636]"
+                >
+                  <div className="p-2.5 rounded bg-[#0C101A] border border-[#25334F] space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-mono font-semibold text-cyan-300 truncate">
+                        {externalSolverReport.solverKind.replace(/_/g, ' ')} ·{' '}
+                        {externalSolverReport.nodeCount} nodes
+                      </span>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <span
+                          className={`px-1.5 py-0.5 rounded text-[9.5px] font-mono font-semibold ${
+                            externalSolverReport.verdict === 'REDESIGN_REQUIRED'
+                              ? 'bg-rose-500/20 text-rose-300 border border-rose-500/40'
+                              : 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
+                          }`}
+                        >
+                          {externalSolverReport.verdict}
+                        </span>
+                        <button
+                          type="button"
+                          aria-label="Clear imported solver report"
+                          onClick={() => onLoadExternalSolverReport(null)}
+                          className="p-0.5 text-[#64748B] hover:text-[#E8EDF5]"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-1.5 text-[11px] font-mono tabular-nums">
+                      <div className="p-2 rounded bg-[#090D16] border border-[#1E2636]">
+                        <div className="text-[10px] text-[#8E9BB0]">
+                          Peak {externalSolverReport.fieldLabel}
+                        </div>
+                        <div className="text-sm font-semibold text-rose-400">
+                          {externalSolverReport.maxVal} {externalSolverReport.unit}
+                        </div>
+                      </div>
+                      <div className="p-2 rounded bg-[#090D16] border border-[#1E2636]">
+                        <div className="text-[10px] text-[#8E9BB0]">Allowable Limit</div>
+                        <div className="text-sm font-semibold text-emerald-400">
+                          {externalSolverReport.allowableLimit} {externalSolverReport.unit}
+                        </div>
+                      </div>
+                    </div>
+
+                    <p className="text-[11px] text-[#CBD5E1] leading-snug">
+                      {externalSolverReport.redesignAction.rationale}
+                    </p>
+                  </div>
+
+                  {/* Top 3D Pinned Hotspots Table */}
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between text-[11px]">
+                      <span className="font-semibold text-[#CBD5E1]">
+                        Pinned 3D Solver Hotspots ({externalSolverReport.hotspots.length})
+                      </span>
+                      <span className="text-[10px] font-mono text-rose-400">
+                        Visible on 3D Model
+                      </span>
+                    </div>
+                    <div className="border border-[#1E2636] rounded overflow-hidden">
+                      <table className="w-full text-[10px] font-mono tabular-nums text-left">
+                        <thead className="bg-[#0D111A] text-[#8E9BB0] border-b border-[#1E2636]">
+                          <tr>
+                            <th className="py-1.5 px-2">Projected OCCT Face &amp; DNA</th>
+                            <th className="py-1.5 px-2 text-right">Value</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-[#1A2233] bg-[#0C101A]">
+                          {externalSolverReport.hotspots.map((hs) => (
+                            <tr key={hs.id}>
+                              <td className="py-1.5 px-2 text-[#CBD5E1]">
+                                <div className="truncate max-w-[190px]">{hs.regionLabel}</div>
+                                <div className="text-[9px] text-[#64748B]">
+                                  {hs.matchedFaceDna ? (
+                                    <span className="text-emerald-400 mr-1.5">{hs.matchedFaceDna}</span>
+                                  ) : null}
+                                  ({hs.xMm}, {hs.yMm}, {hs.zMm}) mm
+                                </div>
+                              </td>
+                              <td
+                                className={`py-1.5 px-2 text-right font-semibold align-top whitespace-nowrap ${
+                                  hs.severity === 'CRITICAL'
+                                    ? 'text-rose-400'
+                                    : hs.severity === 'WARNING'
+                                      ? 'text-amber-300'
+                                      : 'text-cyan-300'
+                                }`}
+                              >
+                                {hs.value} {hs.unit}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+
+                  {/* 1-Click Solver-Guided CAD Redesign -> 3D Boolean Diff */}
+                  {externalSolverReport.redesignAction && (
+                    <div className="p-3 rounded bg-emerald-500/10 border border-emerald-500/40 space-y-2">
+                      <div className="text-[11px] font-semibold text-emerald-300">
+                        Recommended CAD Redesign: {externalSolverReport.redesignAction.summary}
+                      </div>
+                      <p className="text-[10.5px] text-[#CBD5E1] leading-snug">
+                        {externalSolverReport.redesignAction.rationale}
+                      </p>
+                      <button
+                        type="button"
+                        data-testid="btn-apply-solver-redesign"
+                        onClick={() => onApplySolverRedesign(externalSolverReport)}
+                        className="w-full py-2 px-3 rounded bg-emerald-500 hover:bg-emerald-400 text-[#071016] text-xs font-semibold inline-flex items-center justify-center gap-1.5 transition-colors"
+                      >
+                        <Wand2 className="w-3.5 h-3.5 shrink-0" />
+                        <span>Apply Solver-Guided Redesign → 3D Diff</span>
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* v17.0: ASME V&V 20-2009 Grid Convergence Index (GCI) Verifier */}
+              <section
+                data-testid="gci-verifier-panel"
+                className="space-y-2.5 pt-3 border-t border-[#1E2636]"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <h3 className="text-xs font-semibold text-[#E8EDF5]">
+                    ASME V&amp;V 20 Grid Convergence (GCI)
+                  </h3>
+                  <span
+                    data-testid="gci-verdict-badge"
+                    className={`px-1.5 py-0.5 rounded text-[9.5px] font-mono font-semibold ${
+                      gciReport.verdict === 'MESH_INDEPENDENT'
+                        ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
+                        : gciReport.verdict === 'ACCEPTABLE_UNCERTAINTY'
+                          ? 'bg-cyan-500/20 text-cyan-300 border border-cyan-500/40'
+                          : gciReport.verdict === 'REFINE_FURTHER'
+                            ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
+                            : 'bg-rose-500/20 text-rose-300 border border-rose-500/40'
+                    }`}
+                  >
+                    {gciReport.verdict}
+                  </span>
+                </div>
+                <p className="text-[10.5px] text-[#8E9BB0] leading-snug">
+                  Enter 3 external solver outputs (Coarse → Medium → Fine) to prove mesh independence via Richardson Extrapolation.
+                </p>
+
+                <div className="grid grid-cols-3 gap-1">
+                  <button
+                    type="button"
+                    data-testid="gci-preset-stress"
+                    onClick={() => {
+                      setGciQuantity('Peak Von Mises Stress');
+                      setGciUnit('MPa');
+                      setGciCoarse('248.4');
+                      setGciMedium('258.1');
+                      setGciFine('262.9');
+                      setGciRatio('1.414');
+                    }}
+                    className="py-1 px-1.5 rounded bg-[#0C101A] hover:bg-[#172136] border border-[#243047] text-[9.5px] font-mono text-emerald-300 transition-colors"
+                  >
+                    CalculiX MPa
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="gci-preset-dp"
+                    onClick={() => {
+                      setGciQuantity('OpenFOAM Pressure Drop');
+                      setGciUnit('bar');
+                      setGciCoarse('1.842');
+                      setGciMedium('1.715');
+                      setGciFine('1.651');
+                      setGciRatio('1.414');
+                    }}
+                    className="py-1 px-1.5 rounded bg-[#0C101A] hover:bg-[#172136] border border-[#243047] text-[9.5px] font-mono text-cyan-300 transition-colors"
+                  >
+                    OpenFOAM ΔP
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="gci-preset-underresolved"
+                    onClick={() => {
+                      setGciQuantity('Peak Tip Stress');
+                      setGciUnit('MPa');
+                      setGciCoarse('180.0');
+                      setGciMedium('224.0');
+                      setGciFine('252.0');
+                      setGciRatio('1.414');
+                    }}
+                    className="py-1 px-1.5 rounded bg-[#0C101A] hover:bg-[#172136] border border-[#243047] text-[9.5px] font-mono text-amber-300 transition-colors"
+                  >
+                    Under-Resolved
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-2 gap-1.5 text-[10.5px] font-mono">
+                  <label className="space-y-0.5">
+                    <span className="text-[9.5px] text-[#8E9BB0]">Coarse φ₃ ({gciUnit})</span>
+                    <input
+                      type="number"
+                      step="any"
+                      value={gciCoarse}
+                      onChange={(e) => setGciCoarse(e.target.value)}
+                      className="w-full bg-[#0A0D14] border border-[#243047] rounded px-2 py-1 text-[#E8EDF5] tabular-nums focus:outline-none focus:border-cyan-500"
+                    />
+                  </label>
+                  <label className="space-y-0.5">
+                    <span className="text-[9.5px] text-[#8E9BB0]">Medium φ₂ ({gciUnit})</span>
+                    <input
+                      type="number"
+                      step="any"
+                      value={gciMedium}
+                      onChange={(e) => setGciMedium(e.target.value)}
+                      className="w-full bg-[#0A0D14] border border-[#243047] rounded px-2 py-1 text-[#E8EDF5] tabular-nums focus:outline-none focus:border-cyan-500"
+                    />
+                  </label>
+                  <label className="space-y-0.5">
+                    <span className="text-[9.5px] text-[#8E9BB0]">Fine φ₁ ({gciUnit})</span>
+                    <input
+                      type="number"
+                      step="any"
+                      value={gciFine}
+                      onChange={(e) => setGciFine(e.target.value)}
+                      className="w-full bg-[#0A0D14] border border-[#243047] rounded px-2 py-1 text-[#E8EDF5] tabular-nums focus:outline-none focus:border-cyan-500"
+                    />
+                  </label>
+                  <label className="space-y-0.5">
+                    <span className="text-[9.5px] text-[#8E9BB0]">Refinement Ratio r</span>
+                    <input
+                      type="number"
+                      step="0.01"
+                      min="1.1"
+                      max="4"
+                      value={gciRatio}
+                      onChange={(e) => setGciRatio(e.target.value)}
+                      className="w-full bg-[#0A0D14] border border-[#243047] rounded px-2 py-1 text-[#E8EDF5] tabular-nums focus:outline-none focus:border-cyan-500"
+                    />
+                  </label>
+                </div>
+
+                <div className="grid grid-cols-2 gap-1.5 font-mono text-[10.5px] tabular-nums">
+                  <div className="p-2 rounded bg-[#0C101A] border border-[#1E2636]">
+                    <div className="text-[#8E9BB0] text-[9.5px]">Observed Order p</div>
+                    <div className="text-[#E8EDF5] font-semibold">
+                      p = {gciReport.observedOrderP.toFixed(2)}
+                    </div>
+                  </div>
+                  <div className="p-2 rounded bg-[#0C101A] border border-[#1E2636]">
+                    <div className="text-[#8E9BB0] text-[9.5px]">Continuum φ_ext</div>
+                    <div className="text-cyan-300 font-semibold">
+                      {gciReport.extrapolatedContinuumPhi.toFixed(2)} {gciReport.unit}
+                    </div>
+                  </div>
+                  <div className="p-2 rounded bg-[#0C101A] border border-[#1E2636]">
+                    <div className="text-[#8E9BB0] text-[9.5px]">Fine Grid GCI₂₁</div>
+                    <div
+                      className={`font-semibold ${
+                        gciReport.gciFinePct <= 3.0
+                          ? 'text-emerald-400'
+                          : gciReport.gciFinePct <= 8.0
+                            ? 'text-amber-300'
+                            : 'text-rose-400'
+                      }`}
+                    >
+                      ±{gciReport.gciFinePct.toFixed(2)}%
+                    </div>
+                  </div>
+                  <div className="p-2 rounded bg-[#0C101A] border border-[#1E2636]">
+                    <div className="text-[#8E9BB0] text-[9.5px]">Asymptotic Ratio</div>
+                    <div
+                      className={`font-semibold ${
+                        gciReport.inAsymptoticRange ? 'text-emerald-400' : 'text-amber-300'
+                      }`}
+                    >
+                      {gciReport.asymptoticRangeRatio.toFixed(3)} {gciReport.inAsymptoticRange ? '(OK)' : '(Off)'}
+                    </div>
+                  </div>
+                </div>
+
+                <p className="text-[10px] text-[#94A3B8] leading-snug bg-[#0A0D14] border border-[#1E2636] rounded px-2 py-1.5">
+                  {gciReport.summary}
+                </p>
+              </section>
+            </div>
+          )}
+          {inspectorTab === 'SCREENING' && screeningSubTab === 'AERO' && isFlowPart && (
             <>
               <section className="space-y-2.5">
                 <div className="flex items-center justify-between">
@@ -641,8 +1433,8 @@ export function FluidMeshStage({
             </>
           )}
 
-          {/* Track C #4: Coupled Structural-Thermal FEA & Hub-to-Shroud Radial Swirl Profile */}
-          {inspectorTab === 'FEA' && (
+          {/* 1D Pre-Solve Stress & Thermal Sanity Check + Optional Hub-to-Shroud Radial Swirl Profile */}
+          {inspectorTab === 'SCREENING' && screeningSubTab === 'STRESS' && (
             <div className="space-y-4">
               <section className="space-y-2.5">
                 <div className="flex items-center justify-between">
@@ -687,7 +1479,7 @@ export function FluidMeshStage({
 
                 <div className="p-2.5 rounded bg-[#0C101A] border border-[#1E2636] space-y-1 text-[11px]">
                   <div className="flex justify-between font-mono tabular-nums">
-                    <span className="text-[#8E9BB0]">Shroud ΔD (CTE {feaReport.cteUmPerMK} µm/mK)</span>
+                    <span className="text-[#8E9BB0]">Envelope ΔD (CTE {feaReport.cteUmPerMK} µm/mK)</span>
                     <span className="text-cyan-300">
                       {feaReport.shroudThermalShiftMm >= 0 ? '+' : ''}
                       {feaReport.shroudThermalShiftMm.toFixed(3)} mm
@@ -699,60 +1491,62 @@ export function FluidMeshStage({
                 </div>
               </section>
 
-              {/* 11-Station Hub-to-Shroud Radial Velocity Profile SVG Chart */}
-              <section className="space-y-2 pt-3 border-t border-[#1E2636]">
-                <div className="flex items-center justify-between">
-                  <h3 className="text-xs font-semibold text-[#CBD5E1]">
-                    Hub-to-Shroud Radial Profile
-                  </h3>
-                  <span
-                    className={`text-[10px] font-mono ${
-                      radialReport.vortexBreakdownDetected
-                        ? 'text-cyan-300'
-                        : 'text-[#8E9BB0]'
-                    }`}
-                  >
-                    {radialReport.vortexBreakdownDetected
-                      ? `CTRZ Active (S=${radialReport.swirlNumber})`
-                      : `Attached Flow (S=${radialReport.swirlNumber})`}
-                  </span>
-                </div>
-
-                <div className="p-2.5 rounded bg-[#0C101A] border border-[#1E2636] space-y-1.5">
-                  <div className="flex items-center gap-3 text-[10px] font-mono">
-                    <span className="text-cyan-400">━ Axial Vz (m/s)</span>
-                    <span className="text-amber-400">━ Swirl Vθ (m/s)</span>
+              {/* 11-Station Hub-to-Shroud Radial Velocity Profile (only shown on vaned flow parts) */}
+              {hasVanes && (
+                <section className="space-y-2 pt-3 border-t border-[#1E2636]">
+                  <div className="flex items-center justify-between">
+                    <h3 className="text-xs font-semibold text-[#CBD5E1]">
+                      Hub-to-Shroud Radial Profile
+                    </h3>
+                    <span
+                      className={`text-[10px] font-mono ${
+                        radialReport.vortexBreakdownDetected
+                          ? 'text-cyan-300'
+                          : 'text-[#8E9BB0]'
+                      }`}
+                    >
+                      {radialReport.vortexBreakdownDetected
+                        ? `CTRZ Active (S=${radialReport.swirlNumber})`
+                        : `Attached Flow (S=${radialReport.swirlNumber})`}
+                    </span>
                   </div>
-                  <svg viewBox="0 0 310 112" className="w-full h-[112px]" aria-label="Hub to shroud radial velocity profile">
-                    <line x1="30" y1="16" x2="295" y2="16" stroke="#1E293B" strokeDasharray="3 3" strokeWidth="0.8" />
-                    <line x1="30" y1="54" x2="295" y2="54" stroke="#1E293B" strokeDasharray="3 3" strokeWidth="0.8" />
-                    <line x1="30" y1="92" x2="295" y2="92" stroke="#33486B" strokeWidth="1" />
-                    <line x1="30" y1="12" x2="30" y2="92" stroke="#33486B" strokeWidth="1" />
-                    <polyline fill="none" stroke="#22D3EE" strokeWidth="2" points={radialSvgData.vzPts} />
-                    <polyline fill="none" stroke="#F59E0B" strokeWidth="2" points={radialSvgData.vtPts} />
-                    <text x="26" y="18" textAnchor="end" fill="#64748B" fontSize="8" fontFamily="JetBrains Mono">
-                      {radialSvgData.maxV.toFixed(0)}
-                    </text>
-                    <text x="26" y="92" textAnchor="end" fill="#64748B" fontSize="8" fontFamily="JetBrains Mono">
-                      0
-                    </text>
-                    <text x="30" y="106" fill="#94A3B8" fontSize="8.5" fontFamily="JetBrains Mono">
-                      Hub r*=0
-                    </text>
-                    <text x="295" y="106" textAnchor="end" fill="#94A3B8" fontSize="8.5" fontFamily="JetBrains Mono">
-                      Shroud r*=1
-                    </text>
-                  </svg>
-                  <p className="text-[10.5px] text-[#94A3B8] leading-snug">
-                    {radialReport.recirculationNote}
-                  </p>
-                </div>
-              </section>
+
+                  <div className="p-2.5 rounded bg-[#0C101A] border border-[#1E2636] space-y-1.5">
+                    <div className="flex items-center gap-3 text-[10px] font-mono">
+                      <span className="text-cyan-400">━ Axial Vz (m/s)</span>
+                      <span className="text-amber-400">━ Swirl Vθ (m/s)</span>
+                    </div>
+                    <svg viewBox="0 0 310 112" className="w-full h-[112px]" aria-label="Hub to shroud radial velocity profile">
+                      <line x1="30" y1="16" x2="295" y2="16" stroke="#1E293B" strokeDasharray="3 3" strokeWidth="0.8" />
+                      <line x1="30" y1="54" x2="295" y2="54" stroke="#1E293B" strokeDasharray="3 3" strokeWidth="0.8" />
+                      <line x1="30" y1="92" x2="295" y2="92" stroke="#33486B" strokeWidth="1" />
+                      <line x1="30" y1="12" x2="30" y2="92" stroke="#33486B" strokeWidth="1" />
+                      <polyline fill="none" stroke="#22D3EE" strokeWidth="2" points={radialSvgData.vzPts} />
+                      <polyline fill="none" stroke="#F59E0B" strokeWidth="2" points={radialSvgData.vtPts} />
+                      <text x="26" y="18" textAnchor="end" fill="#64748B" fontSize="8" fontFamily="JetBrains Mono">
+                        {radialSvgData.maxV.toFixed(0)}
+                      </text>
+                      <text x="26" y="92" textAnchor="end" fill="#64748B" fontSize="8" fontFamily="JetBrains Mono">
+                        0
+                      </text>
+                      <text x="30" y="106" fill="#94A3B8" fontSize="8.5" fontFamily="JetBrains Mono">
+                        Hub r*=0
+                      </text>
+                      <text x="295" y="106" textAnchor="end" fill="#94A3B8" fontSize="8.5" fontFamily="JetBrains Mono">
+                        Shroud r*=1
+                      </text>
+                    </svg>
+                    <p className="text-[10.5px] text-[#94A3B8] leading-snug">
+                      {radialReport.recirculationNote}
+                    </p>
+                  </div>
+                </section>
+              )}
             </div>
           )}
 
-          {/* Track C #6: 1,000-Sample Monte Carlo Tolerance Yield & Cp/Cpk Simulator */}
-          {inspectorTab === 'MC' && (
+          {/* 1,000-Sample Monte Carlo Tolerance Yield & Cp/Cpk Simulator (flow parts only) */}
+          {inspectorTab === 'SCREENING' && screeningSubTab === 'YIELD' && isFlowPart && (
             <div className="space-y-4">
               <div className="space-y-2">
                 <div className="flex items-center justify-between">
@@ -884,7 +1678,7 @@ export function FluidMeshStage({
             </div>
           )}
 
-          {inspectorTab === 'DOE' && (
+          {inspectorTab === 'SCREENING' && screeningSubTab === 'DOE' && (
             <div className="space-y-4" data-testid="doe-pareto-panel">
               <div className="space-y-2">
                 <div className="flex items-center justify-between">
@@ -1039,6 +1833,259 @@ export function FluidMeshStage({
 
           {inspectorTab === 'SOLVER' && (
             <div className="space-y-4">
+              {/* v17.0: Multi-Solver Pre-Flight Gatekeeper & Opposite-Wall Prism Collision Verifier */}
+              <section
+                data-testid="solver-preflight-panel"
+                className="space-y-2.5 pb-3 border-b border-[#1E2636]"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <h3 className="text-xs font-semibold text-[#E8EDF5]">
+                    Multi-Solver Pre-Flight Gatekeeper
+                  </h3>
+                  <span
+                    data-testid="solver-preflight-verdict"
+                    className={`px-1.5 py-0.5 rounded text-[9.5px] font-mono font-semibold ${
+                      preflightReport.verdict === 'FLIGHT_READY'
+                        ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
+                        : preflightReport.verdict === 'WARNINGS'
+                          ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
+                          : 'bg-rose-500/20 text-rose-300 border border-rose-500/40'
+                    }`}
+                  >
+                    {preflightReport.verdict} · {preflightReport.overallScore}/100
+                  </span>
+                </div>
+
+                {/* 6 External Solver Deck Health Matrix */}
+                <div className="grid grid-cols-3 gap-1.5 font-mono text-[10px] tabular-nums">
+                  {preflightReport.solverChecks.map((chk) => (
+                    <div
+                      key={chk.solver}
+                      title={chk.findings.join(' ')}
+                      className="px-2 py-1.5 rounded bg-[#0C101A] border border-[#1E2636] flex items-center justify-between gap-1"
+                    >
+                      <span className="text-[#CBD5E1] truncate">{chk.solver}</span>
+                      <span
+                        className={`font-semibold shrink-0 ${
+                          chk.status === 'PASS'
+                            ? 'text-emerald-400'
+                            : chk.status === 'WARN'
+                              ? 'text-amber-300'
+                              : 'text-rose-400'
+                        }`}
+                      >
+                        {chk.checksPassed}/{chk.checksTotal}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+
+                {/* Opposite-Wall Boundary-Layer Prism Stack Clearance */}
+                <div className="p-2.5 rounded bg-[#0A0D14] border border-[#1E2636] space-y-1.5">
+                  <div className="flex items-center justify-between text-[10px] font-mono tabular-nums">
+                    <span className="text-[#94A3B8]">Dual-Wall Prism Stack vs Gap</span>
+                    <span
+                      className={
+                        preflightReport.prismCheck.status === 'PASS'
+                          ? 'text-emerald-400 font-semibold'
+                          : preflightReport.prismCheck.status === 'WARN'
+                            ? 'text-amber-300 font-semibold'
+                            : 'text-rose-400 font-semibold'
+                      }
+                    >
+                      {preflightReport.prismCheck.dualWallThicknessMm.toFixed(2)} /{' '}
+                      {preflightReport.prismCheck.estimatedPassageGapMm.toFixed(1)} mm (
+                      {preflightReport.prismCheck.gapFillPct}%)
+                    </span>
+                  </div>
+                  <div className="h-1.5 w-full rounded bg-[#151D2E] overflow-hidden">
+                    <div
+                      className={`h-full transition-all ${
+                        preflightReport.prismCheck.status === 'PASS'
+                          ? 'bg-emerald-500'
+                          : preflightReport.prismCheck.status === 'WARN'
+                            ? 'bg-amber-400'
+                            : 'bg-rose-500'
+                      }`}
+                      style={{
+                        width: `${Math.min(100, Math.max(3, preflightReport.prismCheck.gapFillPct))}%`,
+                      }}
+                    />
+                  </div>
+                  <p className="text-[10px] text-[#94A3B8] leading-snug">
+                    {preflightReport.prismCheck.note}
+                  </p>
+                </div>
+
+                {preflightReport.recommendedMeshPatch && (
+                  <button
+                    type="button"
+                    data-testid="btn-autofix-prism-mesh"
+                    onClick={() =>
+                      onChangeMeshConfig({
+                        ...meshConfig,
+                        ...preflightReport.recommendedMeshPatch,
+                      })
+                    }
+                    className="w-full py-1.5 px-2.5 rounded bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/45 text-amber-200 text-[11px] font-mono font-semibold inline-flex items-center justify-center gap-1.5 transition-colors"
+                  >
+                    <Wand2 className="w-3.5 h-3.5 shrink-0" />
+                    <span>Auto-Tune Mesh for Zero Prism Collision</span>
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  data-testid="btn-download-gci-script"
+                  onClick={handleDownloadGciStudyScript}
+                  className="w-full py-1.5 px-2.5 rounded bg-[#0C101A] hover:bg-[#172136] border border-[#243047] text-[#CBD5E1] text-[10.5px] font-mono inline-flex items-center justify-center gap-1.5 transition-colors"
+                >
+                  <Download className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
+                  <span>Download ASME 3-Mesh GCI Study (.sh)</span>
+                </button>
+              </section>
+
+              {/* v15.0: Real OCCT 8.0 B-Rep External-Solver Pre-Meshing Health Audit */}
+              {occtState.audit?.mesherReadiness && (
+                <section
+                  data-testid="external-mesher-readiness-panel"
+                  className="space-y-2 pb-3 border-b border-[#1E2636]"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <h3 className="text-xs font-semibold text-[#CBD5E1]">
+                      OCCT B-Rep Mesher Readiness
+                    </h3>
+                    <span
+                      className={`text-[10.5px] font-mono font-semibold ${
+                        occtState.audit.mesherReadiness.readiness === 'MESHER_READY'
+                          ? 'text-emerald-400'
+                          : occtState.audit.mesherReadiness.readiness === 'NEEDS_DEFEATURING'
+                            ? 'text-amber-300'
+                            : 'text-rose-400'
+                      }`}
+                    >
+                      Grade {occtState.audit.mesherReadiness.grade} · {occtState.audit.mesherReadiness.score}/100
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-2 gap-1.5 font-mono text-[10.5px] tabular-nums">
+                    <div className="p-2 rounded bg-[#0C101A] border border-[#1E2636]">
+                      <div className="text-[#8E9BB0] text-[9.5px]">Sliver / Micro Faces</div>
+                      <div className="text-[#E8EDF5] font-semibold">
+                        {occtState.audit.mesherReadiness.sliverFaceCount} / {occtState.audit.mesherReadiness.microFaceCount}
+                      </div>
+                    </div>
+                    <div className="p-2 rounded bg-[#0C101A] border border-[#1E2636]">
+                      <div className="text-[#8E9BB0] text-[9.5px]">Gmsh h_min / h_max</div>
+                      <div className="text-cyan-300 font-semibold">
+                        {occtState.audit.mesherReadiness.recommendedGmshMinMm}–{occtState.audit.mesherReadiness.recommendedGmshMaxMm} mm
+                      </div>
+                    </div>
+                    <div className="p-2 rounded bg-[#0C101A] border border-[#1E2636]">
+                      <div className="text-[#8E9BB0] text-[9.5px]">snappyHexMesh Lvl</div>
+                      <div className="text-[#E8EDF5] font-semibold">
+                        ({occtState.audit.mesherReadiness.recommendedSnappyLevels[0]} {occtState.audit.mesherReadiness.recommendedSnappyLevels[1]}) · {occtState.audit.mesherReadiness.recommendedCalculixElement}
+                      </div>
+                    </div>
+                    <div className="p-2 rounded bg-[#0C101A] border border-[#1E2636]">
+                      <div className="text-[#8E9BB0] text-[9.5px]">Worst Tri Aspect</div>
+                      <div className="text-[#E8EDF5] font-semibold">
+                        {occtState.audit.mesherReadiness.worstTriangleAspectRatio.toFixed(1)}× ({occtState.audit.mesherReadiness.featureGradingRatio}:1)
+                      </div>
+                    </div>
+                  </div>
+                  <div className="space-y-1">
+                    {occtState.audit.mesherReadiness.findings.map((finding, idx) => (
+                      <p
+                        key={idx}
+                        className="text-[10px] text-[#94A3B8] leading-snug bg-[#0A0D14] border border-[#1E2636] rounded px-2 py-1"
+                      >
+                        {finding}
+                      </p>
+                    ))}
+                  </div>
+                </section>
+              )}
+
+              {/* v16.0 Breakthrough 2: Dual-Twin Automatic CAE Defeaturing Compiler for External Solvers */}
+              <section
+                data-testid="cae-defeature-twin-panel"
+                className="space-y-2 pb-3 border-b border-[#1E2636]"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <h3 className="text-xs font-semibold text-[#CBD5E1] inline-flex items-center gap-1.5">
+                    <Sparkles className="w-3.5 h-3.5 text-cyan-400" />
+                    <span>Dual-Twin CAE Defeaturing</span>
+                  </h3>
+                  <span className="text-[9.5px] font-mono text-cyan-300">AP242 Twin</span>
+                </div>
+                <p className="text-[10px] text-[#8E9BB0] leading-snug">
+                  Suppresses cosmetic fillets, micro-chamfers &amp; keyways in OCCT 8.0 to export a
+                  mesher-clean STEP twin for OpenFOAM / Gmsh / CalculiX / ANSYS.
+                </p>
+                <button
+                  type="button"
+                  data-testid="btn-compile-cae-twin"
+                  disabled={defeatureLoading}
+                  onClick={() => void handleCompileCaeDefeatureTwin()}
+                  className="w-full py-1.5 px-2.5 rounded bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-500/45 text-cyan-200 text-[11px] font-mono font-semibold inline-flex items-center justify-center gap-1.5 transition-colors disabled:opacity-50"
+                >
+                  {defeatureLoading ? (
+                    <>
+                      <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                      <span>Compiling CAE-Clean STEP Twin...</span>
+                    </>
+                  ) : (
+                    <span>Compile CAE-Clean Defeatured Twin</span>
+                  )}
+                </button>
+                {defeatureError && (
+                  <p className="text-[10px] font-mono text-rose-400 bg-rose-500/10 border border-rose-500/30 rounded px-2 py-1">
+                    {defeatureError}
+                  </p>
+                )}
+                {defeatureReport && (
+                  <div
+                    data-testid="cae-defeature-twin-result"
+                    className="p-2.5 rounded bg-[#0A0D14] border border-cyan-500/35 space-y-2 font-mono text-[10px] tabular-nums"
+                  >
+                    <div className="grid grid-cols-2 gap-1.5">
+                      <div className="p-1.5 rounded bg-[#0E131F] border border-[#1E2636]">
+                        <div className="text-[#8E9BB0] text-[9px]">Faces (Mfg → CAE)</div>
+                        <div className="text-[#E8EDF5] font-semibold">
+                          {defeatureReport.manufacturingTwin.faceCount} →{' '}
+                          {defeatureReport.caeCleanTwin.faceCount}
+                          {defeatureReport.faceReductionPct > 0 && (
+                            <span className="text-emerald-400 ml-1">
+                              (-{defeatureReport.faceReductionPct}%)
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                      <div className="p-1.5 rounded bg-[#0E131F] border border-[#1E2636]">
+                        <div className="text-[#8E9BB0] text-[9px]">Volume ΔV / Grade</div>
+                        <div className="text-emerald-400 font-semibold">
+                          Δ{defeatureReport.volumeDeltaPct}% · Grade {defeatureReport.caeCleanTwin.mesherGrade}
+                        </div>
+                      </div>
+                    </div>
+                    <p className="text-[10px] font-sans text-[#94A3B8] leading-snug">
+                      {defeatureReport.summary}
+                    </p>
+                    {defeatureReport.defeaturedStepText.length > 100 && (
+                      <button
+                        type="button"
+                        data-testid="btn-download-defeatured-step"
+                        onClick={handleDownloadDefeaturedStep}
+                        className="w-full py-1.5 px-2 rounded bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/45 text-emerald-200 text-[10.5px] font-semibold inline-flex items-center justify-center gap-1.5 transition-colors"
+                      >
+                        <Download className="w-3.5 h-3.5 shrink-0" />
+                        <span>Download CAE-Clean AP242 .STEP</span>
+                      </button>
+                    )}
+                  </div>
+                )}
+              </section>
+
               <div className="space-y-2">
                 <h3 className="text-xs font-semibold text-[#CBD5E1]">
                   Invariant Semantic Boundary Patches

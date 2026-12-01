@@ -1,9 +1,12 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
+  Check,
   CheckCircle2,
+  Copy,
   Download,
   FileCode2,
   PackageCheck,
+  RotateCcw,
   AlertTriangle,
 } from 'lucide-react';
 import {
@@ -11,7 +14,8 @@ import {
   createEngineeringBundleZip,
   type GeneratedArtifact,
 } from '../engine/exporters';
-import type { OcctClientState } from '../engine/occtTypes';
+import { runExternalSolverPreflightAudit } from '../engine/externalSolverPreflight';
+import type { ExternalSolverReport, OcctClientState } from '../engine/occtTypes';
 import type {
   AeroThermalReport,
   ConstraintSolverReport,
@@ -29,7 +33,10 @@ interface ExportStageProps {
   meshConfig: MeshConfig;
   envelope: ToleranceEnvelope;
   occtState: OcctClientState;
+  assemblyStep?: string | null;
+  externalSolverReport?: ExternalSolverReport | null;
   onRequestOcctStep: () => void;
+  onRetryOcctBuild?: () => void;
 }
 
 function triggerFileDownload(blob: Blob, filename: string) {
@@ -53,14 +60,30 @@ export function ExportStage({
   meshConfig,
   envelope,
   occtState,
+  assemblyStep,
+  externalSolverReport,
   onRequestOcctStep,
+  onRetryOcctBuild,
 }: ExportStageProps) {
-  // Ensure genuine OpenCASCADE 8.0 AP242 STEP strings are populated on Export stage entry
+  // App.tsx automatically requests the AP242 STEP payload when entering Stage 5.
+  // Only re-trigger on user retry if the previous build errored.
   useEffect(() => {
-    if (!occtState.solidStep && occtState.status !== 'COMPILING') {
+    if (occtState.status === 'IDLE' && !occtState.solidStep) {
       onRequestOcctStep();
     }
-  }, [occtState.solidStep, occtState.status, onRequestOcctStep]);
+  }, [occtState.status, occtState.solidStep, onRequestOcctStep]);
+
+  const preflightReport = useMemo(
+    () =>
+      runExternalSolverPreflightAudit({
+        spec,
+        meshConfig,
+        aero,
+        occtAudit: occtState.audit ?? null,
+        envelope,
+      }),
+    [spec, meshConfig, aero, occtState.audit, envelope],
+  );
 
   const artifacts = useMemo(
     () =>
@@ -71,14 +94,15 @@ export function ExportStage({
         aero,
         meshConfig,
         envelope,
-        occtState.audit
-          ? {
-              solidStep: occtState.solidStep ?? undefined,
-              fluidStep: occtState.fluidStep ?? undefined,
-              solidMesh: occtState.solidMesh ?? undefined,
-              audit: occtState.audit,
-            }
-          : undefined,
+        {
+          solidStep: occtState.solidStep ?? undefined,
+          fluidStep: occtState.fluidStep ?? undefined,
+          assemblyStep: assemblyStep ?? undefined,
+          solidMesh: occtState.solidMesh ?? undefined,
+          audit: occtState.audit ?? undefined,
+          externalSolverReport: externalSolverReport ?? null,
+          preflightReport,
+        },
       ),
     [
       spec,
@@ -88,14 +112,18 @@ export function ExportStage({
       meshConfig,
       envelope,
       occtState.audit,
+      preflightReport,
       occtState.solidStep,
       occtState.fluidStep,
       occtState.solidMesh,
+      assemblyStep,
+      externalSolverReport,
     ],
   );
 
   const [selectedPath, setSelectedPath] = useState<string>(artifacts[0].path);
   const [exportingZip, setExportingZip] = useState(false);
+  const [copiedPath, setCopiedPath] = useState<string | null>(null);
 
   const selectedArtifact: GeneratedArtifact =
     artifacts.find((a) => a.path === selectedPath) ?? artifacts[0];
@@ -131,6 +159,18 @@ export function ExportStage({
     const fileName = item.path.split('/').pop() ?? 'artifact.txt';
     const blob = new Blob([item.content], { type: 'text/plain;charset=utf-8' });
     triggerFileDownload(blob, fileName);
+  }
+
+  async function handleCopySingle(item: GeneratedArtifact) {
+    try {
+      await navigator.clipboard.writeText(item.content);
+      setCopiedPath(item.path);
+      window.setTimeout(() => {
+        setCopiedPath((prev) => (prev === item.path ? null : prev));
+      }, 1800);
+    } catch {
+      // Clipboard API unavailable in restricted contexts
+    }
   }
 
   const hasRealStep = Boolean(occtState.solidStep && occtState.audit?.isValid);
@@ -209,6 +249,27 @@ export function ExportStage({
               </div>
             ))}
           </div>
+
+          {occtState.status === 'ERROR' && (
+            <div
+              data-testid="export-occt-error-banner"
+              className="p-2.5 rounded bg-rose-500/10 border border-rose-500/40 space-y-2 text-[11px]"
+            >
+              <div className="text-rose-200 leading-snug">
+                {occtState.error || 'OpenCASCADE AP242 STEP compilation failed.'}
+              </div>
+              {onRetryOcctBuild && (
+                <button
+                  type="button"
+                  onClick={onRetryOcctBuild}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded bg-rose-500/20 hover:bg-rose-500/30 border border-rose-400/50 text-rose-100 text-[11px] font-medium transition-colors"
+                >
+                  <RotateCcw className="w-3 h-3" />
+                  <span>Retry STEP Compilation</span>
+                </button>
+              )}
+            </div>
+          )}
 
           <button
             type="button"
@@ -294,14 +355,35 @@ export function ExportStage({
             </span>
           </div>
 
-          <button
-            type="button"
-            onClick={() => handleDownloadSingle(selectedArtifact)}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded bg-[#182133] hover:bg-[#212E47] border border-[#2A3852] text-xs font-medium text-[#E8EDF5] whitespace-nowrap shrink-0 transition-colors"
-          >
-            <Download className="w-3.5 h-3.5 text-cyan-400" />
-            <span>Download File</span>
-          </button>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              data-testid="export-copy-artifact-btn"
+              onClick={() => void handleCopySingle(selectedArtifact)}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded bg-[#141C2B] hover:bg-[#1E2A42] border border-[#26334B] text-xs font-medium text-[#CBD5E1] whitespace-nowrap transition-colors"
+            >
+              {copiedPath === selectedArtifact.path ? (
+                <>
+                  <Check className="w-3.5 h-3.5 text-emerald-400" />
+                  <span className="text-emerald-300">Copied</span>
+                </>
+              ) : (
+                <>
+                  <Copy className="w-3.5 h-3.5 text-[#94A3B8]" />
+                  <span>Copy</span>
+                </>
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => handleDownloadSingle(selectedArtifact)}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded bg-[#182133] hover:bg-[#212E47] border border-[#2A3852] text-xs font-medium text-[#E8EDF5] whitespace-nowrap transition-colors"
+            >
+              <Download className="w-3.5 h-3.5 text-cyan-400" />
+              <span>Download File</span>
+            </button>
+          </div>
         </div>
 
         <div className="flex-1 overflow-auto p-5">

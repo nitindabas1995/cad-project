@@ -11,7 +11,26 @@ import {
   computeStructuralThermalFea,
   runMonteCarloYield,
 } from './structuralDfm';
-import type { OcctBrepAudit, OcctTessellatedMesh } from './occtTypes';
+import {
+  generateProductionDrawingDxf,
+  generateProductionDrawingSvg,
+} from './drawingExporter';
+import { generateIges53 } from './igesExporter';
+import {
+  computeManufacturingCostReport,
+  generateCncRoughingGcode,
+} from './manufacturingEngine';
+import type {
+  ExternalSolverReport,
+  OcctBrepAudit,
+  OcctTessellatedMesh,
+} from './occtTypes';
+import {
+  computeAssemblyToleranceStackup,
+  generateEcoDesignDossierMarkdown,
+} from './toleranceStackup';
+import { generateGciThreeMeshStudyScript } from './gciMeshConvergence';
+import type { ExternalSolverPreflightReport } from './externalSolverPreflight';
 import type {
   AeroThermalReport,
   ConstraintSolverReport,
@@ -25,7 +44,24 @@ export interface GeneratedArtifact {
   path: string;
   label: string;
   category: 'SPEC' | 'CAD' | 'METROLOGY' | 'CFD';
-  language: 'json' | 'python' | 'step' | 'stl' | 'obj' | 'geo' | 'foam' | 'cfg' | 'k' | 'java';
+  language:
+    | 'json'
+    | 'python'
+    | 'step'
+    | 'igs'
+    | 'stl'
+    | 'obj'
+    | 'svg'
+    | 'dxf'
+    | 'geo'
+    | 'foam'
+    | 'cfg'
+    | 'k'
+    | 'java'
+    | 'javascript'
+    | 'nc'
+    | 'md'
+    | 'sh';
   content: string;
 }
 
@@ -91,22 +127,69 @@ export function generateCadQueryScript(
         : prog.base.kind === 'loft'
           ? emitLoftLines(prog.base.stations, 'solid', Boolean(prog.base.ruled))
           : [
-              `    poly = [${prog.base.polygon.map(([x, y]) => `(${x.toFixed(3)}, ${y.toFixed(3)})`).join(', ')}]`,
-              `    solid = cq.Workplane("XY").workplane(offset=${(prog.base.zStartMm ?? -prog.base.thicknessMm / 2).toFixed(3)}).polyline(poly).close().extrude(${prog.base.thicknessMm.toFixed(3)})`,
+              `    poly = [${prog.base.polygon.map(([u, v]) => `(${u.toFixed(3)}, ${v.toFixed(3)})`).join(', ')}]`,
+              `    solid = cq.Workplane("${prog.base.plane ?? 'XY'}").workplane(offset=${(prog.base.offsetMm ?? prog.base.zStartMm ?? -prog.base.thicknessMm / 2).toFixed(3)}).polyline(poly).close().extrude(${prog.base.thicknessMm.toFixed(3)})`,
             ];
 
     const opLines = (prog.operations ?? []).map((op, i) => {
       if (op.op === 'cylinder_cut' || op.op === 'cylinder_add') {
         const fn = op.op === 'cylinder_cut' ? 'cut' : 'union';
-        const plane = op.axis === 'X' ? 'YZ' : op.axis === 'Y' ? 'XZ' : 'XY';
-        return `    # Op ${i + 1}: ${op.label}\n    cyl_${i} = cq.Workplane("${plane}").transformed(offset=(${op.originMm.join(', ')})).circle(${op.radiusMm.toFixed(3)}).extrude(${op.lengthMm.toFixed(3)})\n    solid = solid.${fn}(cyl_${i})`;
+        const dir = op.axis === 'X' ? '(1, 0, 0)' : op.axis === 'Y' ? '(0, 1, 0)' : '(0, 0, 1)';
+        const [ox, oy, oz] = op.originMm.map((v) => v.toFixed(3));
+        const mir = op.mirror && op.mirror !== 'NONE' ? `  # mirror=${op.mirror}` : '';
+        return `    # Op ${i + 1}: ${op.label}${mir}\n    cyl_${i} = cq.Workplane(obj=cq.Solid.makeCylinder(${op.radiusMm.toFixed(3)}, ${op.lengthMm.toFixed(3)}, cq.Vector(${ox}, ${oy}, ${oz}), cq.Vector${dir}))\n    solid = solid.${fn}(cyl_${i})`;
       }
       if (op.op === 'bolt_circle_cut') {
-        return `    # Op ${i + 1}: ${op.label}\n    for k in range(${op.count}):\n        ang = math.radians(${op.startAngleDeg ?? 0} + k * 360.0 / ${op.count})\n        hx, hy = ${(op.bcdDiameterMm / 2).toFixed(3)} * math.cos(ang), ${(op.bcdDiameterMm / 2).toFixed(3)} * math.sin(ang)\n        solid = solid.cut(cq.Workplane("XY").workplane(offset=${op.zStartMm.toFixed(3)}).center(hx, hy).circle(${(op.holeDiameterMm / 2).toFixed(3)}).extrude(${op.depthMm.toFixed(3)}))`;
+        const axis = op.axis ?? 'Z';
+        const dir = axis === 'X' ? '(1, 0, 0)' : axis === 'Y' ? '(0, 1, 0)' : '(0, 0, 1)';
+        const [cx, cy, cz] = op.centerMm ?? [0, 0, 0];
+        const vecExpr =
+          axis === 'X'
+            ? `(${op.zStartMm.toFixed(3)}, ${cx.toFixed(3)} + hu, ${cz.toFixed(3)} + hv)`
+            : axis === 'Y'
+              ? `(${cx.toFixed(3)} + hu, ${op.zStartMm.toFixed(3)}, ${cz.toFixed(3)} + hv)`
+              : `(${cx.toFixed(3)} + hu, ${cy.toFixed(3)} + hv, ${op.zStartMm.toFixed(3)})`;
+        return `    # Op ${i + 1}: ${op.label} (axis=${axis})\n    for k in range(${op.count}):\n        ang = math.radians(${op.startAngleDeg ?? 0} + k * 360.0 / ${op.count})\n        hu, hv = ${(op.bcdDiameterMm / 2).toFixed(3)} * math.cos(ang), ${(op.bcdDiameterMm / 2).toFixed(3)} * math.sin(ang)\n        solid = solid.cut(cq.Workplane(obj=cq.Solid.makeCylinder(${(op.holeDiameterMm / 2).toFixed(3)}, ${op.depthMm.toFixed(3)}, cq.Vector${vecExpr}, cq.Vector${dir})))`;
+      }
+      if (op.op === 'polar_boss_array') {
+        const axis = op.axis ?? 'Z';
+        const dir = axis === 'X' ? '(1, 0, 0)' : axis === 'Y' ? '(0, 1, 0)' : '(0, 0, 1)';
+        const holeLine = op.holeDiameterMm
+          ? `\n        solid = solid.cut(cq.Workplane(obj=cq.Solid.makeCylinder(${(op.holeDiameterMm / 2).toFixed(3)}, ${(op.lengthMm + 4).toFixed(3)}, cq.Vector(bu, bv, ${(op.axisStartMm - 2).toFixed(3)}), cq.Vector${dir})))`
+          : '';
+        return `    # Op ${i + 1}: ${op.label} (${op.count}x Ø${op.bossDiameterMm.toFixed(1)} lugs on Ø${op.bcdDiameterMm.toFixed(1)} BCD)\n    for k in range(${op.count}):\n        ang = math.radians(${op.startAngleDeg ?? 45} + k * 360.0 / ${op.count})\n        bu, bv = ${(op.bcdDiameterMm / 2).toFixed(3)} * math.cos(ang), ${(op.bcdDiameterMm / 2).toFixed(3)} * math.sin(ang)\n        solid = solid.union(cq.Workplane(obj=cq.Solid.makeCylinder(${(op.bossDiameterMm / 2).toFixed(3)}, ${op.lengthMm.toFixed(3)}, cq.Vector(bu, bv, ${op.axisStartMm.toFixed(3)}), cq.Vector${dir})))${holeLine}`;
+      }
+      if (op.op === 'revolve_add' || op.op === 'revolve_cut') {
+        const fn = op.op === 'revolve_cut' ? 'cut' : 'union';
+        const segs = op.segments
+          .map((seg) =>
+            seg.kind === 'arc' && seg.via
+              ? `.threePointArc((${seg.via[0].toFixed(3)}, ${seg.via[1].toFixed(3)}), (${seg.to[0].toFixed(3)}, ${seg.to[1].toFixed(3)}))`
+              : `.lineTo(${seg.to[0].toFixed(3)}, ${seg.to[1].toFixed(3)})`,
+          )
+          .join('');
+        return `    # Op ${i + 1}: ${op.label} (revolve_${fn === 'cut' ? 'cut' : 'add'} axis=${op.axis ?? 'Z'})\n    rev_${i} = cq.Workplane("XZ").moveTo(${op.start[0].toFixed(3)}, ${op.start[1].toFixed(3)})${segs}.close().revolve(360, (0, 0, 0), (0, 1, 0))\n    solid = solid.${fn}(rev_${i})`;
+      }
+      if (op.op === 'rect_hole_pattern') {
+        const dir = op.axis === 'X' ? '(1, 0, 0)' : op.axis === 'Y' ? '(0, 1, 0)' : '(0, 0, 1)';
+        const originExpr =
+          op.axis === 'Z'
+            ? `(u, v, ${op.axisStartMm.toFixed(3)})`
+            : op.axis === 'Y'
+              ? `(u, ${op.axisStartMm.toFixed(3)}, v)`
+              : `(${op.axisStartMm.toFixed(3)}, u, v)`;
+        return `    # Op ${i + 1}: ${op.label} (${op.countU}x${op.countV} Ø${op.holeDiameterMm.toFixed(2)} along ${op.axis})\n    for iu in range(${op.countU}):\n        u = ${op.centerUVMm[0].toFixed(3)} + (iu - ${(op.countU - 1) / 2}) * ${op.pitchUMm.toFixed(3)}\n        for iv in range(${op.countV}):\n            v = ${op.centerUVMm[1].toFixed(3)} + (iv - ${(op.countV - 1) / 2}) * ${op.pitchVMm.toFixed(3)}\n            solid = solid.cut(cq.Workplane(obj=cq.Solid.makeCylinder(${(op.holeDiameterMm / 2).toFixed(3)}, ${op.depthMm.toFixed(3)}, cq.Vector${originExpr}, cq.Vector${dir})))`;
+      }
+      if (op.op === 'extrude_add' || op.op === 'extrude_cut') {
+        const fn = op.op === 'extrude_cut' ? 'cut' : 'union';
+        const polyStr = op.polygon.map(([u, v]) => `(${u.toFixed(3)}, ${v.toFixed(3)})`).join(', ');
+        const mir = op.mirror && op.mirror !== 'NONE' ? `  # mirror=${op.mirror}` : '';
+        return `    # Op ${i + 1}: ${op.label}${mir}\n    ext_${i} = cq.Workplane("${op.plane}").workplane(offset=${op.offsetMm.toFixed(3)}).polyline([${polyStr}]).close().extrude(${op.thicknessMm.toFixed(3)})\n    solid = solid.${fn}(ext_${i})`;
       }
       if (op.op === 'box_cut' || op.op === 'box_add') {
         const fn = op.op === 'box_cut' ? 'cut' : 'union';
-        return `    # Op ${i + 1}: ${op.label}\n    box_${i} = cq.Workplane("XY").transformed(offset=(${op.centerMm.join(', ')}), rotate=(0, 0, ${op.rotationZDeg ?? 0})).box(${op.widthMm.toFixed(3)}, ${op.depthMm.toFixed(3)}, ${op.heightMm.toFixed(3)})\n    solid = solid.${fn}(box_${i})`;
+        const mir = op.mirror && op.mirror !== 'NONE' ? `  # mirror=${op.mirror}` : '';
+        return `    # Op ${i + 1}: ${op.label}${mir}\n    box_${i} = cq.Workplane("XY").transformed(offset=(${op.centerMm.join(', ')}), rotate=(0, 0, ${op.rotationZDeg ?? 0})).box(${op.widthMm.toFixed(3)}, ${op.depthMm.toFixed(3)}, ${op.heightMm.toFixed(3)})\n    solid = solid.${fn}(box_${i})`;
       }
       if (op.op === 'loft_add' || op.op === 'loft_cut') {
         const fn = op.op === 'loft_cut' ? 'cut' : 'union';
@@ -117,7 +200,12 @@ export function generateCadQueryScript(
         const span = Math.max(1.5, op.outerRadiusMm - op.innerRadiusMm);
         const rMid = (op.innerRadiusMm + op.outerRadiusMm) / 2;
         const h = Math.max(1.0, op.zEndMm - op.zStartMm);
-        return `    # Op ${i + 1}: ${op.label} (${op.count} blades/fins, twist ${op.twistDeg ?? 0}°)\n    for k in range(${op.count}):\n        ang = ${op.startAngleDeg ?? 0} + k * 360.0 / ${op.count}\n        b = cq.Workplane("XY").workplane(offset=${op.zStartMm.toFixed(3)}).transformed(rotate=(0, 0, ang)).center(${rMid.toFixed(3)}, 0).rect(${span.toFixed(3)}, ${op.thicknessMm.toFixed(3)}).extrude(${h.toFixed(3)})\n        solid = solid.${fn}(b)`;
+        const twist = op.twistDeg ?? 0;
+        const bladeBody =
+          Math.abs(twist) > 0.5
+            ? `        b = cq.Workplane("XY").workplane(offset=${op.zStartMm.toFixed(3)}).transformed(rotate=(0, 0, ang)).center(${rMid.toFixed(3)}, 0).rect(${span.toFixed(3)}, ${op.thicknessMm.toFixed(3)}).workplane(offset=${h.toFixed(3)}).transformed(rotate=(0, 0, ${twist.toFixed(2)})).center(${rMid.toFixed(3)}, 0).rect(${span.toFixed(3)}, ${op.thicknessMm.toFixed(3)}).loft(ruled=True)`
+            : `        b = cq.Workplane("XY").workplane(offset=${op.zStartMm.toFixed(3)}).transformed(rotate=(0, 0, ang)).center(${rMid.toFixed(3)}, 0).rect(${span.toFixed(3)}, ${op.thicknessMm.toFixed(3)}).extrude(${h.toFixed(3)})`;
+        return `    # Op ${i + 1}: ${op.label} (${op.count} blades/fins, twist ${twist}°)\n    for k in range(${op.count}):\n        ang = ${op.startAngleDeg ?? 0} + k * 360.0 / ${op.count}\n${bladeBody}\n        solid = solid.${fn}(b)`;
       }
       if (op.op === 'fillet') {
         return `    # Op ${i + 1}: ${op.label}\n    solid = solid.edges().fillet(${op.radiusMm.toFixed(3)})`;
@@ -488,6 +576,43 @@ export function generateOcctAsciiStl(
   return `${lines.join('\n')}\n`;
 }
 
+export function generateOcctWavefrontObj(
+  mesh: OcctTessellatedMesh,
+  objectName: string,
+): string {
+  const safeName = objectName.replace(/[^A-Za-z0-9_-]/g, '_') || 'HELIXCAD_SOLID';
+  const lines: string[] = [
+    `# HelixCAD Aero OpenCASCADE 8.0 Watertight Wavefront OBJ`,
+    `# Units: Millimeters (MM)`,
+    `o ${safeName}`,
+    `g ${safeName}_brep_solid`,
+  ];
+  const { vertices, normals, triangles } = mesh;
+  const vertCount = Math.floor(vertices.length / 3);
+  for (let i = 0; i < vertCount; i++) {
+    lines.push(
+      `v ${vertices[i * 3].toFixed(4)} ${vertices[i * 3 + 1].toFixed(4)} ${vertices[i * 3 + 2].toFixed(4)}`,
+    );
+  }
+  const hasNormals = normals.length >= vertCount * 3;
+  if (hasNormals) {
+    for (let i = 0; i < vertCount; i++) {
+      lines.push(
+        `vn ${normals[i * 3].toFixed(5)} ${normals[i * 3 + 1].toFixed(5)} ${normals[i * 3 + 2].toFixed(5)}`,
+      );
+    }
+  }
+  const triCount = Math.floor(triangles.length / 3);
+  for (let t = 0; t < triCount; t++) {
+    const a = triangles[t * 3] + 1;
+    const b = triangles[t * 3 + 1] + 1;
+    const c = triangles[t * 3 + 2] + 1;
+    if (a < 1 || b < 1 || c < 1 || a > vertCount || b > vertCount || c > vertCount) continue;
+    lines.push(hasNormals ? `f ${a}//${a} ${b}//${b} ${c}//${c}` : `f ${a} ${b} ${c}`);
+  }
+  return `${lines.join('\n')}\n`;
+}
+
 export function generateWavefrontObj(
   spec: ExtractedBlueprintSpec,
   envelope: ToleranceEnvelope = 'NOMINAL',
@@ -503,7 +628,17 @@ export function generateGmshGeo(
 ): string {
   const baseSize =
     meshConfig.density === 'FINE' ? 0.55 : meshConfig.density === 'MEDIUM' ? 0.95 : 1.55;
-  const firstLayerMm = (aero.nominal.firstCellHeightUm / 1000).toFixed(5);
+  const safeFirstUm =
+    Number.isFinite(aero.nominal.firstCellHeightUm) && aero.nominal.firstCellHeightUm > 0.5
+      ? aero.nominal.firstCellHeightUm
+      : 25.0;
+  const firstLayerMm = Math.min(baseSize * 0.25, safeFirstUm / 1000).toFixed(5);
+  const safeGrowth = Number.isFinite(meshConfig.growthRate)
+    ? Math.max(1.05, Math.min(1.5, meshConfig.growthRate))
+    : 1.2;
+  const safeLayers = Number.isFinite(meshConfig.boundaryLayers)
+    ? Math.max(2, Math.min(20, Math.round(meshConfig.boundaryLayers)))
+    : 5;
 
   return `// Gmsh 4.x Parametric Fluid Domain Meshing Script
 // Part: ${spec.partNumber} (${spec.partName})
@@ -518,12 +653,12 @@ Mesh.Algorithm3D = 10; // HXT 3D Tetrahedral
 Mesh.Optimize = 1;
 Mesh.OptimizeNetgen = 1;
 
-// Target y+ = ${meshConfig.targetYPlus} -> First prism cell height = ${aero.nominal.firstCellHeightUm} um
+// Target y+ = ${meshConfig.targetYPlus} -> First prism cell height = ${safeFirstUm.toFixed(1)} um
 Field[1] = BoundaryLayer;
 Field[1].FacesList = {3, 4, 5, 6}; // Semantic wall patches (shroud, hub, vane pressure/suction)
 Field[1].hwall_n = ${firstLayerMm};
-Field[1].ratio = ${meshConfig.growthRate.toFixed(2)};
-Field[1].nbLayers = ${meshConfig.boundaryLayers};
+Field[1].ratio = ${safeGrowth.toFixed(2)};
+Field[1].nbLayers = ${safeLayers};
 Field[1].Quads = 1;
 BoundaryLayer Field = 1;
 
@@ -568,6 +703,18 @@ export function generateOpenFoamVelocityBC(
   spec: ExtractedBlueprintSpec,
   aero: AeroThermalReport,
 ): string {
+  const safeVel =
+    Number.isFinite(aero.nominal.axialVelocityMs) && aero.nominal.axialVelocityMs > 0.05
+      ? aero.nominal.axialVelocityMs
+      : 10.0;
+  const safeMdot =
+    Number.isFinite(spec.operatingConditions.massFlowKgS) && spec.operatingConditions.massFlowKgS > 1e-4
+      ? spec.operatingConditions.massFlowKgS
+      : 0.05;
+  const safeRho =
+    Number.isFinite(spec.operatingConditions.fluidDensityKgM3) && spec.operatingConditions.fluidDensityKgM3 > 0.05
+      ? spec.operatingConditions.fluidDensityKgM3
+      : 1.225;
   return `FoamFile
 {
     version     2.0;
@@ -576,20 +723,20 @@ export function generateOpenFoamVelocityBC(
     object      U;
 }
 dimensions      [0 1 -1 0 0 0 0];
-internalField   uniform (0 0 ${aero.nominal.axialVelocityMs.toFixed(2)});
+internalField   uniform (0 0 ${safeVel.toFixed(2)});
 boundaryField
 {
     inlet_cap
     {
         type            flowRateInletVelocity;
-        massFlowRate    constant ${spec.operatingConditions.massFlowKgS.toFixed(4)};
-        rhoInlet        ${spec.operatingConditions.fluidDensityKgM3.toFixed(3)};
-        value           uniform (0 0 ${aero.nominal.axialVelocityMs.toFixed(2)});
+        massFlowRate    constant ${safeMdot.toFixed(4)};
+        rhoInlet        ${safeRho.toFixed(3)};
+        value           uniform (0 0 ${safeVel.toFixed(2)});
     }
     outlet_cap
     {
         type            pressureInletOutletVelocity;
-        value           uniform (0 0 ${aero.nominal.axialVelocityMs.toFixed(2)});
+        value           uniform (0 0 ${safeVel.toFixed(2)});
     }
     "(shroud_inner_wall|hub_outer_wall|vane_pressure_side|vane_suction_side)"
     {
@@ -600,7 +747,11 @@ boundaryField
 }
 
 export function generateOpenFoamPressureBC(spec: ExtractedBlueprintSpec): string {
-  const pPa = Math.round(spec.operatingConditions.designPressureBar * 1e5);
+  const safeBar =
+    Number.isFinite(spec.operatingConditions.designPressureBar) && spec.operatingConditions.designPressureBar > 0.05
+      ? spec.operatingConditions.designPressureBar
+      : 1.013;
+  const pPa = Math.round(safeBar * 1e5);
   return `FoamFile
 {
     version     2.0;
@@ -633,7 +784,23 @@ export function generateSu2Config(
   spec: ExtractedBlueprintSpec,
   aero: AeroThermalReport,
 ): string {
-  const pPa = Math.round(spec.operatingConditions.designPressureBar * 1e5);
+  const safeBar =
+    Number.isFinite(spec.operatingConditions.designPressureBar) && spec.operatingConditions.designPressureBar > 0.05
+      ? spec.operatingConditions.designPressureBar
+      : 1.013;
+  const safeTempK =
+    Number.isFinite(spec.operatingConditions.inletTempK) && spec.operatingConditions.inletTempK > 20
+      ? spec.operatingConditions.inletTempK
+      : 293.15;
+  const safeMach =
+    Number.isFinite(aero.nominal.throatMach) && aero.nominal.throatMach > 0.02
+      ? Math.min(6.0, aero.nominal.throatMach)
+      : 0.05;
+  const safeRe =
+    Number.isFinite(aero.nominal.reynoldsNumber) && aero.nominal.reynoldsNumber > 100
+      ? Math.round(aero.nominal.reynoldsNumber)
+      : 50000;
+  const pPa = Math.round(safeBar * 1e5);
   return `% SU2 Compressible RANS Aero-Thermal Case Configuration
 % Generated from ${spec.partNumber} (${spec.partName})
 SOLVER= RANS
@@ -642,14 +809,14 @@ MATH_PROBLEM= DIRECT
 SYSTEM_MEASUREMENTS= SI
 
 % Title-Block Operating Conditions (${spec.operatingConditions.fluidMedium})
-FREESTREAM_TEMPERATURE= ${spec.operatingConditions.inletTempK.toFixed(1)}
+FREESTREAM_TEMPERATURE= ${safeTempK.toFixed(1)}
 FREESTREAM_PRESSURE= ${pPa}
-MACH_NUMBER= ${Math.max(0.02, aero.nominal.throatMach).toFixed(4)}
-REYNOLDS_NUMBER= ${aero.nominal.reynoldsNumber}
+MACH_NUMBER= ${safeMach.toFixed(4)}
+REYNOLDS_NUMBER= ${safeRe}
 
 % Semantic Invariant Markers
 MARKER_HEATFLUX= ( shroud_inner_wall, 0.0, hub_outer_wall, 0.0, vane_pressure_side, 0.0, vane_suction_side, 0.0 )
-MARKER_INLET= ( inlet_cap, ${spec.operatingConditions.inletTempK.toFixed(1)}, ${Math.round(pPa * 1.08)}, 0.0, 0.0, 1.0 )
+MARKER_INLET= ( inlet_cap, ${safeTempK.toFixed(1)}, ${Math.round(pPa * 1.08)}, 0.0, 0.0, 1.0 )
 MARKER_OUTLET= ( outlet_cap, ${pPa} )
 
 MESH_FILENAME= part_mesh.su2
@@ -667,7 +834,19 @@ export function generateAnsysPreprocessScript(
   const named = occtAudit?.namedSelections?.length
     ? occtAudit.namedSelections
     : aero.patches.map((p) => p.name);
-  const pPa = Math.round(spec.operatingConditions.designPressureBar * 1e5);
+  const safeBar =
+    Number.isFinite(spec.operatingConditions.designPressureBar) && spec.operatingConditions.designPressureBar > 0.05
+      ? spec.operatingConditions.designPressureBar
+      : 1.013;
+  const safeTempK =
+    Number.isFinite(spec.operatingConditions.inletTempK) && spec.operatingConditions.inletTempK > 20
+      ? spec.operatingConditions.inletTempK
+      : 293.15;
+  const pPa = Math.round(safeBar * 1e5);
+  const safeFirstUm =
+    Number.isFinite(aero.nominal.firstCellHeightUm) && aero.nominal.firstCellHeightUm > 0.5
+      ? aero.nominal.firstCellHeightUm
+      : 25.0;
   return `# ANSYS Mechanical / Fluent Pre-Processor Setup Script (PyMechanical / SpaceClaim)
 # Part: ${spec.partNumber} — ${spec.partName}
 # Material: ${spec.material} (rho = ${spec.alloyDensityKgM3} kg/m^3)
@@ -681,7 +860,7 @@ BREP_VALID = ${occtAudit ? (occtAudit.isValid ? 'True' : 'False') : 'True'}
 MIN_EDGE_MM = ${occtAudit?.minEdgeLengthMm ?? 0.3}
 SLIVER_FACES = ${occtAudit?.sliverFaceCount ?? 0}
 TARGET_Y_PLUS = ${meshConfig.targetYPlus}
-FIRST_CELL_HEIGHT_M = ${(aero.nominal.firstCellHeightUm * 1e-6).toExponential(3)}
+FIRST_CELL_HEIGHT_M = ${(safeFirstUm * 1e-6).toExponential(3)}
 INFLATION_LAYERS = ${meshConfig.boundaryLayers}
 GROWTH_RATE = ${meshConfig.growthRate}
 
@@ -702,12 +881,12 @@ def configure_ansys_mechanical(model):
     # Apply fixed support on Datum A / Bearing Journal Named Selection
     fixed = analysis.AddFixedSupport()
     fixed.Location = model.NamedSelections.Children[0]
-    # Apply internal/design operating pressure (${spec.operatingConditions.designPressureBar} bar = ${pPa} Pa)
+    # Apply internal/design operating pressure (${safeBar} bar = ${pPa} Pa)
     press = analysis.AddPressure()
     press.Magnitude.Output.SetDiscreteValue(0, Quantity("${pPa} [Pa]"))
-    # Thermal condition from title block (${spec.operatingConditions.inletTempK} K)
+    # Thermal condition from title block (${safeTempK} K)
     therm = analysis.AddThermalCondition()
-    therm.Magnitude.Output.SetDiscreteValue(0, Quantity("${spec.operatingConditions.inletTempK} [K]"))
+    therm.Magnitude.Output.SetDiscreteValue(0, Quantity("${safeTempK} [K]"))
     print("ANSYS Mechanical pre-processing configured. Ready for solve().")
 `;
 }
@@ -716,18 +895,57 @@ export function generateLsDynaKeywordDeck(
   spec: ExtractedBlueprintSpec,
   aero: AeroThermalReport,
 ): string {
-  const matDensityTonneMm3 = (spec.alloyDensityKgM3 * 1e-12).toExponential(4);
-  const youngsMpa = spec.material.toLowerCase().includes('ti')
-    ? 114000
-    : spec.material.toLowerCase().includes('copper') || spec.material.toLowerCase().includes('grcop')
-      ? 125000
-      : 195000;
-  const yieldMpa = spec.material.toLowerCase().includes('inconel')
-    ? 1030
-    : spec.material.toLowerCase().includes('stainless')
-      ? 290
-      : 780;
-  const pressMpa = (spec.operatingConditions.designPressureBar * 0.1).toFixed(4);
+  const fmt10 = (val: string | number): string => {
+    const s = String(val);
+    return s.length <= 10 ? s.padStart(10) : Number(val).toExponential(3).padStart(10);
+  };
+  const safeDensity =
+    Number.isFinite(spec.alloyDensityKgM3) && spec.alloyDensityKgM3 > 100
+      ? spec.alloyDensityKgM3
+      : 7850;
+  const matDensityTonneMm3 = (safeDensity * 1e-12).toExponential(3);
+  const matLow = (spec.material || '').toLowerCase();
+  const isAl = /\b(al|6061|7075|2024|alsi|alum)/.test(matLow);
+  const isTi = /\b(ti|titanium|ti-6|ti64)/.test(matLow);
+  const isCu = /\b(cu|copper|c18150|grcop|brass|bronze)/.test(matLow);
+  const isInconel = /\b(inconel|in718|in625|hastelloy|waspaloy)/.test(matLow);
+  const isStainless = /\b(316|304|stainless|17-4)/.test(matLow);
+
+  const youngsMpa = isAl
+    ? 71700
+    : isTi
+      ? 114000
+      : isCu
+        ? 125000
+        : isInconel
+          ? 205000
+          : isStainless
+            ? 193000
+            : 205000;
+  const poisson = isAl ? '0.33' : isTi ? '0.34' : isCu ? '0.34' : '0.30';
+  const yieldMpa = isAl
+    ? (matLow.includes('7075') ? 503 : 276)
+    : isTi
+      ? 880
+      : isCu
+        ? 380
+        : isInconel
+          ? 1030
+          : isStainless
+            ? 290
+            : 620;
+  const safeBar =
+    Number.isFinite(spec.operatingConditions.designPressureBar) && spec.operatingConditions.designPressureBar >= 0
+      ? spec.operatingConditions.designPressureBar
+      : 1.013;
+  const safeTempK =
+    Number.isFinite(spec.operatingConditions.inletTempK) && spec.operatingConditions.inletTempK > 20
+      ? spec.operatingConditions.inletTempK
+      : 293.15;
+  const safeFlowArea = Number.isFinite(aero.nominal.effectiveFlowAreaMm2)
+    ? aero.nominal.effectiveFlowAreaMm2
+    : 0;
+  const pressMpa = (safeBar * 0.1).toFixed(4);
   return `*KEYWORD
 *TITLE
 ${spec.partNumber} - ${spec.partName} (HelixCAD Aero LS-DYNA Pre-Processor Deck)
@@ -744,18 +962,18 @@ $    secid    elform       aet
          1         2         0
 *MAT_PLASTIC_KINEMATIC
 $      mid        ro         e        pr      sigy      etan      beta
-         1${matDensityTonneMm3.padStart(10)}${String(youngsMpa).padStart(10)}      0.30${String(yieldMpa).padStart(10)}   2500.00       0.0
+${fmt10(1)}${fmt10(matDensityTonneMm3)}${fmt10(youngsMpa)}${fmt10(poisson)}${fmt10(yieldMpa)}${fmt10('2500.00')}${fmt10('0.0')}
 *PART
 ${spec.partNumber}_SOLID_BODY
 $      pid     secid       mid     eosid      hgid      grav    adpopt      tmid
          1         1         1         0         0         0         0         0
 *LOAD_SEGMENT_SET
 $     ssid      lcid        sf        at
-        10         1${pressMpa.padStart(10)}       0.0
+        10         1${fmt10(pressMpa)}       0.0
 *BOUNDARY_SPC_SET
 $     nsid       cid      dofx      dofy      dofz     dofrx     dofry     dofrz
          1         0         1         1         1         1         1         1
-$ Reference 1D Analytical Pre-Check: Flow Area=${aero.nominal.effectiveFlowAreaMm2} mm2, P=${pressMpa} MPa, T=${spec.operatingConditions.inletTempK} K
+$ Reference 1D Analytical Pre-Check: Flow Area=${safeFlowArea} mm2, P=${pressMpa} MPa, T=${safeTempK} K
 *END
 `;
 }
@@ -764,14 +982,32 @@ export function generateComsolImportScript(
   spec: ExtractedBlueprintSpec,
   aero: AeroThermalReport,
 ): string {
-  const pPa = Math.round(spec.operatingConditions.designPressureBar * 1e5);
+  const safeBar =
+    Number.isFinite(spec.operatingConditions.designPressureBar) && spec.operatingConditions.designPressureBar > 0.05
+      ? spec.operatingConditions.designPressureBar
+      : 1.013;
+  const safeTempK =
+    Number.isFinite(spec.operatingConditions.inletTempK) && spec.operatingConditions.inletTempK > 20
+      ? spec.operatingConditions.inletTempK
+      : 293.15;
+  const safeMdot =
+    Number.isFinite(spec.operatingConditions.massFlowKgS) && spec.operatingConditions.massFlowKgS >= 0
+      ? spec.operatingConditions.massFlowKgS
+      : 0.0;
+  const safeFirstUm =
+    Number.isFinite(aero.nominal.firstCellHeightUm) && aero.nominal.firstCellHeightUm > 0.5
+      ? aero.nominal.firstCellHeightUm
+      : 25.0;
+  const pPa = Math.round(safeBar * 1e5);
+  const rawIdent = (spec.partNumber || 'HelixPart').replace(/[^A-Za-z0-9]/g, '_');
+  const javaClassName = `${/^[0-9]/.test(rawIdent) || !rawIdent ? `Part_${rawIdent}` : rawIdent}_Setup`;
   return `// COMSOL Multiphysics Model Java API Pre-Processor Script
 // Part: ${spec.partNumber} — ${spec.partName}
 // Imports OpenCASCADE AP242 STEP geometry and configures Solid Mechanics + Fluid Flow BCs.
 import com.comsol.model.*;
 import com.comsol.model.util.*;
 
-public class ${spec.partNumber.replace(/[^A-Za-z0-9]/g, '_')}_Setup {
+public class ${javaClassName} {
   public static Model run() {
     Model model = ModelUtil.create("Model");
     model.component().create("comp1", true);
@@ -786,9 +1022,9 @@ public class ${spec.partNumber.replace(/[^A-Za-z0-9]/g, '_')}_Setup {
 
     // 2. Material & Operating Parameters (${spec.material})
     model.param().set("P_design", "${pPa}[Pa]", "Blueprint design pressure");
-    model.param().set("T_inlet", "${spec.operatingConditions.inletTempK}[K]", "Title-block operating temperature");
-    model.param().set("mdot", "${spec.operatingConditions.massFlowKgS}[kg/s]", "Design mass flow rate");
-    model.param().set("y1_first_cell", "${aero.nominal.firstCellHeightUm}[um]", "Target y+ first prism layer height");
+    model.param().set("T_inlet", "${safeTempK}[K]", "Title-block operating temperature");
+    model.param().set("mdot", "${safeMdot}[kg/s]", "Design mass flow rate");
+    model.param().set("y1_first_cell", "${safeFirstUm}[um]", "Target y+ first prism layer height");
 
     // 3. Physics: Solid Mechanics (solid) & Turbulent Flow k-omega SST (spf)
     model.component("comp1").physics().create("solid", "SolidMechanics", "geom1");
@@ -810,14 +1046,36 @@ export function buildAllEngineeringArtifacts(
   occtData?: {
     solidStep?: string | null;
     fluidStep?: string | null;
+    assemblyStep?: string | null;
     solidMesh?: OcctTessellatedMesh | null;
     audit?: OcctBrepAudit | null;
+    externalSolverReport?: ExternalSolverReport | null;
+    preflightReport?: ExternalSolverPreflightReport | null;
   },
 ): GeneratedArtifact[] {
   const fea = computeStructuralThermalFea(spec, envelope);
   const radial = computeRadialAeroProfile(spec, envelope);
   const dfm = computeDfmAudit(spec, 'Z_POS', envelope);
   const monteCarlo = runMonteCarloYield(spec, 1000, 3.0);
+  const meshFallbackVol = buildParametricTriangleMesh(spec, envelope).properties.signedVolumeCm3;
+  const costReport = computeManufacturingCostReport(
+    spec,
+    occtData?.audit ?? null,
+    meshFallbackVol,
+    10,
+    envelope,
+  );
+  const stackupReport = computeAssemblyToleranceStackup(spec, envelope);
+  const cncGcode = generateCncRoughingGcode(spec, occtData?.audit ?? null, envelope);
+  const ecoDossier = generateEcoDesignDossierMarkdown({
+    spec,
+    envelope,
+    occtAudit: occtData?.audit ?? null,
+    metrology,
+    stackup: stackupReport,
+    costReport,
+    externalSolverReport: occtData?.externalSolverReport ?? null,
+  });
   const hasOcctMesh = Boolean(occtData?.solidMesh && occtData.solidMesh.triangles.length >= 3);
 
   const artifacts: GeneratedArtifact[] = [
@@ -855,6 +1113,56 @@ export function buildAllEngineeringArtifacts(
           },
         ]
       : []),
+    ...(occtData?.assemblyStep
+      ? [
+          {
+            path: `outputs/${spec.partNumber}_assembly.step`,
+            label: 'OpenCASCADE Multi-Body Assembly STEP (AP242)',
+            category: 'CAD' as const,
+            language: 'step' as const,
+            content: occtData.assemblyStep,
+          },
+        ]
+      : []),
+    ...(hasOcctMesh
+      ? [
+          {
+            path: `outputs/${spec.partNumber}.igs`,
+            label: 'IGES 5.3 NURBS & Edges (.igs)',
+            category: 'CAD' as const,
+            language: 'igs' as const,
+            content: generateIges53(
+              occtData!.solidMesh!,
+              spec.partNumber,
+              spec.material,
+            ),
+          },
+          {
+            path: `outputs/${spec.partNumber}_drawing.svg`,
+            label: '2D Production Drawing (ISO A3 SVG)',
+            category: 'CAD' as const,
+            language: 'svg' as const,
+            content: generateProductionDrawingSvg(
+              spec,
+              occtData!.solidMesh!,
+              occtData?.audit ?? null,
+              envelope,
+            ),
+          },
+          {
+            path: `outputs/${spec.partNumber}_drawing.dxf`,
+            label: '2D Production Drawing (AutoCAD DXF)',
+            category: 'CAD' as const,
+            language: 'dxf' as const,
+            content: generateProductionDrawingDxf(
+              spec,
+              occtData!.solidMesh!,
+              occtData?.audit ?? null,
+              envelope,
+            ),
+          },
+        ]
+      : []),
     {
       path: `outputs/${spec.partNumber}.stl`,
       label: hasOcctMesh
@@ -868,10 +1176,14 @@ export function buildAllEngineeringArtifacts(
     },
     {
       path: `outputs/${spec.partNumber}.obj`,
-      label: 'Semantic-Grouped Wavefront OBJ',
+      label: hasOcctMesh
+        ? 'OpenCASCADE 8.0 Watertight Mesh (OBJ)'
+        : 'Semantic-Grouped Wavefront OBJ',
       category: 'CAD',
       language: 'obj',
-      content: generateWavefrontObj(spec, envelope),
+      content: hasOcctMesh
+        ? generateOcctWavefrontObj(occtData!.solidMesh!, `${spec.partNumber}_${envelope}`)
+        : generateWavefrontObj(spec, envelope),
     },
     {
       path: 'cae/ansys_preprocess.py',
@@ -944,12 +1256,62 @@ export function buildAllEngineeringArtifacts(
       content: generateOpenFoamPressureBC(spec),
     },
     {
+      path: `cam/${spec.partNumber}_roughing.nc`,
+      label: 'CNC Turn-Mill Roughing G-Code (.nc)',
+      category: 'CAD',
+      language: 'nc',
+      content: cncGcode,
+    },
+    {
+      path: 'outputs/manufacturing_should_cost.json',
+      label: 'DFM Process Routing & Should-Cost Curve',
+      category: 'METROLOGY',
+      language: 'json',
+      content: JSON.stringify({ costReport, stackupReport }, null, 2),
+    },
+    {
+      path: `outputs/${spec.partNumber}_eco_design_dossier.md`,
+      label: 'Engineering Design Review & ECO Dossier (.md)',
+      category: 'SPEC',
+      language: 'md',
+      content: ecoDossier,
+    },
+    ...(spec.replicadScript
+      ? [
+          {
+            path: `cad/${spec.partNumber}_replicad_brep.js`,
+            label: 'Executable Replicad / OpenCASCADE 8.0 Script (.js)',
+            category: 'CAD' as const,
+            language: 'javascript' as const,
+            content: spec.replicadScript,
+          },
+        ]
+      : []),
+    {
       path: 'cfd/su2_case.cfg',
       label: 'SU2 Compressible RANS Config',
       category: 'CFD',
       language: 'cfg',
       content: generateSu2Config(spec, aero),
     },
+    {
+      path: 'cae/gci_3mesh_study_runner.sh',
+      label: 'ASME V&V 20 3-Mesh GCI Study Runner (.sh)',
+      category: 'CFD',
+      language: 'sh',
+      content: generateGciThreeMeshStudyScript(spec, meshConfig, aero, occtData?.audit ?? null),
+    },
+    ...(occtData?.preflightReport
+      ? [
+          {
+            path: 'cae/external_solver_preflight_report.json',
+            label: 'Multi-Solver Pre-Flight & Prism Audit (.json)',
+            category: 'CFD' as const,
+            language: 'json' as const,
+            content: JSON.stringify(occtData.preflightReport, null, 2),
+          },
+        ]
+      : []),
   ];
   return artifacts;
 }
@@ -963,3 +1325,84 @@ export async function createEngineeringBundleZip(
   }
   return zip.generateAsync({ type: 'blob' });
 }
+
+/**
+ * Generates a standards-compliant 3MF (.3mf) Open Packaging Conventions ZIP archive
+ * directly from the live OpenCASCADE 8.0 watertight tessellation (ready for PrusaSlicer,
+ * Bambu Studio, Cura, and OrcaSlicer in exact millimeter coordinates).
+ */
+export async function generateOcct3mfBlob(
+  mesh: OcctTessellatedMesh,
+  spec: ExtractedBlueprintSpec,
+): Promise<Blob> {
+  const escapeXml = (s: string) =>
+    s
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&apos;');
+  const safeTitle = escapeXml(spec.partName || spec.partNumber || 'HelixCAD Part');
+  const safePartNumber = escapeXml(spec.partNumber || 'PART');
+  const { vertices, triangles } = mesh;
+  const vertCount = Math.floor(vertices.length / 3);
+  const triCount = Math.floor(triangles.length / 3);
+
+  const vertLines: string[] = [];
+  for (let i = 0; i < vertCount; i++) {
+    vertLines.push(
+      `          <vertex x="${vertices[i * 3].toFixed(4)}" y="${vertices[i * 3 + 1].toFixed(4)}" z="${vertices[i * 3 + 2].toFixed(4)}" />`,
+    );
+  }
+  const triLines: string[] = [];
+  for (let t = 0; t < triCount; t++) {
+    const v1 = triangles[t * 3];
+    const v2 = triangles[t * 3 + 1];
+    const v3 = triangles[t * 3 + 2];
+    if (v1 < 0 || v2 < 0 || v3 < 0 || v1 >= vertCount || v2 >= vertCount || v3 >= vertCount) continue;
+    triLines.push(`          <triangle v1="${v1}" v2="${v2}" v3="${v3}" />`);
+  }
+
+  const modelXml = `<?xml version="1.0" encoding="UTF-8"?>
+<model unit="millimeter" xml:lang="en-US" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">
+  <metadata name="Title">${safeTitle}</metadata>
+  <metadata name="Designer">HelixCAD Aero (OpenCASCADE 8.0)</metadata>
+  <metadata name="Description">${safeTitle} (${safePartNumber}) — Watertight B-Rep Mesh</metadata>
+  <resources>
+    <object id="1" type="model" name="${safeTitle}">
+      <mesh>
+        <vertices>
+${vertLines.join('\n')}
+        </vertices>
+        <triangles>
+${triLines.join('\n')}
+        </triangles>
+      </mesh>
+    </object>
+  </resources>
+  <build>
+    <item objectid="1" />
+  </build>
+</model>
+`;
+
+  const contentTypesXml = `<?xml version="1.0" encoding="UTF-8"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml" />
+  <Default Extension="model" ContentType="application/vnd.ms-package.3dmanufacturing-3dmodel+xml" />
+</Types>
+`;
+
+  const relsXml = `<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Target="/3D/3dmodel.model" Id="rel0" Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel" />
+</Relationships>
+`;
+
+  const zip = new JSZip();
+  zip.file('[Content_Types].xml', contentTypesXml);
+  zip.file('_rels/.rels', relsXml);
+  zip.file('3D/3dmodel.model', modelXml);
+  return zip.generateAsync({ type: 'blob', compression: 'DEFLATE' });
+}
+

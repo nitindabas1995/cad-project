@@ -179,6 +179,43 @@ export function buildParametricTriangleMesh(
     return { triangles: tris, properties };
   }
 
+  if (
+    spec.partFamily === 'custom_program' &&
+    (Boolean(spec.replicadScript) || !spec.features.some((ft) => ft.key === 'flange_od'))
+  ) {
+    const mmFeats = spec.features
+      .filter((ft) => ft.unit === 'mm' && Number.isFinite(ft.nominal) && ft.nominal > 2)
+      .map((ft) => ft.nominal)
+      .sort((a, b) => b - a);
+    const dimX = mmFeats[0] ?? 120;
+    const dimY = mmFeats[1] ?? Math.max(24, dimX * 0.45);
+    const dimZ = mmFeats[2] ?? Math.max(18, dimY * 0.6);
+    const nx = 16;
+    const ny = 10;
+    const hx = dimX / 2;
+    const hy = dimY / 2;
+    for (let ix = 0; ix < nx; ix++) {
+      const x0 = -hx + (ix / nx) * dimX;
+      const x1 = -hx + ((ix + 1) / nx) * dimX;
+      for (let iy = 0; iy < ny; iy++) {
+        const y0 = -hy + (iy / ny) * dimY;
+        const y1 = -hy + ((iy + 1) / ny) * dimY;
+        addQuad(tris, [x0, y0, dimZ], [x1, y0, dimZ], [x1, y1, dimZ], [x0, y1, dimZ], 'shroud_outer_wall');
+        addQuad(tris, [x0, y1, 0], [x1, y1, 0], [x1, y0, 0], [x0, y0, 0], 'inlet_flange_face');
+      }
+      addQuad(tris, [x0, -hy, 0], [x1, -hy, 0], [x1, -hy, dimZ], [x0, -hy, dimZ], 'shroud_outer_wall');
+      addQuad(tris, [x1, hy, 0], [x0, hy, 0], [x0, hy, dimZ], [x1, hy, dimZ], 'shroud_outer_wall');
+    }
+    for (let iy = 0; iy < ny; iy++) {
+      const y0 = -hy + (iy / ny) * dimY;
+      const y1 = -hy + ((iy + 1) / ny) * dimY;
+      addQuad(tris, [-hx, y1, 0], [-hx, y0, 0], [-hx, y0, dimZ], [-hx, y1, dimZ], 'shroud_outer_wall');
+      addQuad(tris, [hx, y0, 0], [hx, y1, 0], [hx, y1, dimZ], [hx, y0, dimZ], 'shroud_outer_wall');
+    }
+    const properties = computeTriangleMeshProperties(tris, spec.alloyDensityKgM3);
+    return { triangles: tris, properties };
+  }
+
   const rFlange = f.flange_od / 2;
   const rShroudO = f.shroud_od / 2;
   const rShroudI = f.shroud_id / 2;

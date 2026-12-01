@@ -1,6 +1,7 @@
 import { useMemo, useRef, useState } from 'react';
 import { ZoomIn, ZoomOut, RotateCcw, ScanSearch, Loader2, X } from 'lucide-react';
 import { getFeatureMap } from '../engine/constraintSolver';
+import { apiFetchJson } from '../engine/safeFetch';
 import type { OcctClientState } from '../engine/occtTypes';
 import type { ExtractedBlueprintSpec, ParametricFeature } from '../engine/types';
 
@@ -31,6 +32,7 @@ export function BlueprintSheetCanvas({
 }: BlueprintSheetCanvasProps) {
   const [zoom, setZoom] = useState(1);
   const [cropMode, setCropMode] = useState(false);
+  const [showViewCrops, setShowViewCrops] = useState(true);
   const [dragStart, setDragStart] = useState<{ x: number; y: number } | null>(null);
   const [cropRect, setCropRect] = useState<{ x: number; y: number; w: number; h: number } | null>(null);
   const [cropLoading, setCropLoading] = useState(false);
@@ -222,19 +224,31 @@ export function BlueprintSheetCanvas({
         return cx >= bx - 0.04 && cx <= bx + bw + 0.04 && cy >= by - 0.04 && cy <= by + bh + 0.04;
       });
 
-      const res = await fetch('/api/extract-crop', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          imageBase64,
-          mimeType: 'image/png',
-          hintLabel: nearby ? `${nearby.id} ${nearby.label}` : spec.partName,
-        }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || 'High-DPI crop extraction failed.');
-      }
+      const data = await apiFetchJson<{
+        cropResult?: {
+          calloutText?: string;
+          nominalValue?: number;
+          unit?: string;
+          tolPlus?: number;
+          tolMinus?: number;
+          gdtSymbol?: string;
+          datums?: string[];
+          confidence?: number;
+          notes?: string;
+        };
+      }>(
+        '/api/extract-crop',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            imageBase64,
+            mimeType: 'image/png',
+            hintLabel: nearby ? `${nearby.id} ${nearby.label}` : spec.partName,
+          }),
+        },
+        { fallbackError: 'High-DPI crop extraction failed.' },
+      );
       setCropResult(data.cropResult ?? {});
     } catch (err) {
       setCropError(err instanceof Error ? err.message : 'Unable to inspect cropped region.');
@@ -306,6 +320,23 @@ export function BlueprintSheetCanvas({
             <span>{cropMode ? 'Drag ROI Box...' : 'Crop-to-Inspect'}</span>
           </button>
 
+          {spec.uploadedImageUrl &&
+            spec.detectedViewRegions &&
+            spec.detectedViewRegions.length > 0 && (
+              <button
+                type="button"
+                data-testid="toggle-view-crops"
+                onClick={() => setShowViewCrops((v) => !v)}
+                className={`px-2 py-1 rounded text-[11px] font-mono border whitespace-nowrap shrink-0 transition-colors ${
+                  showViewCrops
+                    ? 'bg-emerald-500/15 border-emerald-500/45 text-emerald-300'
+                    : 'bg-[#141C2B] border-[#25324B] text-[#8E9BB0] hover:text-[#E8EDF5]'
+                }`}
+              >
+                {spec.detectedViewRegions.length} View Crops
+              </button>
+            )}
+
           <span className="h-4 w-px bg-[#243047]" aria-hidden="true" />
 
           <button
@@ -350,13 +381,40 @@ export function BlueprintSheetCanvas({
           data-testid="blueprint-sheet"
         >
           {spec.uploadedImageUrl ? (
-            <img
-              ref={imgRef}
-              src={spec.uploadedImageUrl}
-              alt={`Uploaded 2D engineering blueprint for ${spec.partName}`}
-              referrerPolicy="no-referrer"
-              className="w-full h-full object-contain bg-[#0B1220] pointer-events-none"
-            />
+            <>
+              <img
+                ref={imgRef}
+                src={spec.uploadedImageUrl}
+                alt={`Uploaded 2D engineering blueprint for ${spec.partName}`}
+                referrerPolicy="no-referrer"
+                className="w-full h-full object-contain bg-[#0B1220] pointer-events-none"
+              />
+              {showViewCrops &&
+                spec.detectedViewRegions &&
+                spec.detectedViewRegions.length > 0 && (
+                  <div
+                    data-testid="detected-view-crops-overlay"
+                    className="absolute inset-0 pointer-events-none"
+                  >
+                    {spec.detectedViewRegions.map((region) => (
+                      <div
+                        key={region.id}
+                        style={{
+                          left: `${region.bboxNorm[0] * 100}%`,
+                          top: `${region.bboxNorm[1] * 100}%`,
+                          width: `${region.bboxNorm[2] * 100}%`,
+                          height: `${region.bboxNorm[3] * 100}%`,
+                        }}
+                        className="absolute border border-dashed border-emerald-400/75 bg-emerald-400/[0.04]"
+                      >
+                        <span className="inline-block px-1.5 py-0.5 bg-[#090D16]/90 border-r border-b border-emerald-500/50 text-[9px] font-mono text-emerald-300">
+                          {region.label} ({region.inkCoveragePct}%)
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+            </>
           ) : (
             <svg
               ref={svgRef}
@@ -931,8 +989,8 @@ export function BlueprintSheetCanvas({
             </svg>
           )}
 
-          {/* Interactive GD&T Callout Bounding Boxes Overlay (hidden on live OCCT custom HLR sheets to keep engineering projection clean) */}
-          {!isCustomProjectedSheet && spec.features.map((feat) => {
+          {/* Interactive GD&T Callout Bounding Boxes Overlay (hidden on custom_program sheets whose feature boxes are not pixel-calibrated) */}
+          {!isCustomProjectedSheet && spec.partFamily !== 'custom_program' && spec.features.map((feat) => {
             const [x, y, w, h] = feat.bboxNorm;
             const isSelected = selectedFeatureId === feat.id;
             const isAmbiguous = feat.status === 'AMBIGUOUS' || feat.status === 'CONFLICTING';

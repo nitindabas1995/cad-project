@@ -1,3 +1,7 @@
+import type { DetectedViewRegion } from './drawingViewCropper';
+import type { BrepProofReport } from './brepProofVerifier';
+export type { DetectedViewRegion, BrepProofReport };
+
 export type PartFamily =
   | 'axial_swirler'
   | 'coaxial_injector'
@@ -34,6 +38,8 @@ export interface CadLoftStation {
   twistDeg?: number;
 }
 
+export type CadMirrorMode = 'NONE' | 'X' | 'Y' | 'Z' | 'XY';
+
 export type CadBooleanOp =
   | {
       op: 'cylinder_cut' | 'cylinder_add';
@@ -42,6 +48,7 @@ export type CadBooleanOp =
       lengthMm: number;
       originMm: [number, number, number];
       axis: 'Z' | 'X' | 'Y';
+      mirror?: CadMirrorMode;
     }
   | {
       op: 'bolt_circle_cut';
@@ -52,6 +59,29 @@ export type CadBooleanOp =
       zStartMm: number;
       depthMm: number;
       startAngleDeg?: number;
+      /** Drilling axis (default 'Z'); when 'X' or 'Y', zStartMm is start coordinate along that axis */
+      axis?: 'X' | 'Y' | 'Z';
+      /** Optional 3D center offset [x, y, z] for off-origin bolt circles */
+      centerMm?: [number, number, number];
+    }
+  | {
+      op: 'polar_boss_array';
+      label: string;
+      count: number;
+      bcdDiameterMm: number;
+      bossDiameterMm: number;
+      /** Drilling/extrusion axis (default 'Z') */
+      axis?: 'X' | 'Y' | 'Z';
+      /** Start coordinate along axis */
+      axisStartMm: number;
+      /** Length of boss along +axis */
+      lengthMm: number;
+      startAngleDeg?: number;
+      /** Optional coaxial bolt hole drilled through each boss */
+      holeDiameterMm?: number;
+      /** Optional connecting web width back to center barrel (mm) so outer ears never float */
+      webWidthMm?: number;
+      centerMm?: [number, number, number];
     }
   | {
       op: 'box_cut' | 'box_add';
@@ -61,6 +91,48 @@ export type CadBooleanOp =
       heightMm: number;
       centerMm: [number, number, number];
       rotationZDeg?: number;
+      mirror?: CadMirrorMode;
+    }
+  | {
+      op: 'extrude_add' | 'extrude_cut';
+      label: string;
+      /** Sketch plane: 'XY' ([x,y] along +Z), 'XZ' ([x,z] along +Y), or 'YZ' ([y,z] along +X) */
+      plane: 'XY' | 'XZ' | 'YZ';
+      polygon: [number, number][];
+      /** Optional arc-capable 2D contour (when provided, overrides straight-line polygon) */
+      start?: [number, number];
+      segments?: CadRevolveSegment[];
+      offsetMm: number;
+      thicknessMm: number;
+      mirror?: CadMirrorMode;
+    }
+  | {
+      op: 'revolve_add' | 'revolve_cut';
+      label: string;
+      /** Revolution axis (default 'Z'); sketch points are [radiusMm, axialMm] */
+      axis?: 'X' | 'Y' | 'Z';
+      originMm?: [number, number, number];
+      start: [number, number];
+      segments: CadRevolveSegment[];
+      mirror?: CadMirrorMode;
+    }
+  | {
+      op: 'rect_hole_pattern';
+      label: string;
+      /** Drilling axis along which through/blind holes are cut */
+      axis: 'X' | 'Y' | 'Z';
+      /** Pattern center [u, v] in plane perpendicular to axis: Z->[x,y], Y->[x,z], X->[y,z] */
+      centerUVMm: [number, number];
+      countU: number;
+      countV: number;
+      pitchUMm: number;
+      pitchVMm: number;
+      holeDiameterMm: number;
+      /** Start coordinate along drilling axis */
+      axisStartMm: number;
+      /** Cut depth along +axis */
+      depthMm: number;
+      mirror?: CadMirrorMode;
     }
   | {
       op: 'loft_add' | 'loft_cut';
@@ -85,11 +157,13 @@ export type CadBooleanOp =
       op: 'fillet';
       label: string;
       radiusMm: number;
+      edgeFilter?: 'ALL' | 'BOTTOM_PERIMETER' | 'TOP_PERIMETER' | 'VERTICAL' | 'HORIZONTAL' | 'OUTER';
     }
   | {
       op: 'chamfer';
       label: string;
       distanceMm: number;
+      edgeFilter?: 'ALL' | 'BOTTOM_PERIMETER' | 'TOP_PERIMETER' | 'VERTICAL' | 'HORIZONTAL' | 'OUTER';
     }
   | {
       op: 'shell';
@@ -101,19 +175,28 @@ export type CadBooleanOp =
     };
 
 export interface CadProgramIR {
-  version: '1.0' | '2.0';
+  version: '1.0' | '2.0' | '2.5' | '3.0';
   summary: string;
   base:
     | {
         kind: 'revolve';
+        /** Revolution axis (default 'Z'); profile points are [radiusMm >= 0, axialMm] */
+        axis?: 'X' | 'Y' | 'Z';
         start: [number, number];
         segments: CadRevolveSegment[];
       }
     | {
         kind: 'extrude';
-        /** Closed 2D polygon vertices [xMm, yMm] in XY plane */
+        /** Sketch plane: 'XY' (default, [x,y] along +Z), 'XZ' ([x,z] along +Y), or 'YZ' ([y,z] along +X) */
+        plane?: 'XY' | 'XZ' | 'YZ';
+        /** Closed 2D polygon vertices [uMm, vMm] in the chosen sketch plane */
         polygon: [number, number][];
+        /** Optional arc-capable 2D contour (overrides polygon when present) */
+        start?: [number, number];
+        segments?: CadRevolveSegment[];
         thicknessMm: number;
+        /** Start coordinate along the extrusion axis (+Z for XY, +Y for XZ, +X for YZ) */
+        offsetMm?: number;
         zStartMm?: number;
       }
     | {
@@ -203,6 +286,31 @@ export interface AuditLogEntry {
   engineer: string;
 }
 
+export interface CadAgentTraceItem {
+  id: string;
+  turn: number;
+  kind: 'PLAN' | 'STEP' | 'INSPECT' | 'FIT_CHECK' | 'VISUAL_CHECK' | 'ROLLBACK' | 'FINALIZE' | 'NOTE';
+  title: string;
+  status: 'OK' | 'WARN' | 'ROLLED_BACK';
+  detail: string;
+  volumeDeltaMm3?: number;
+  faceCount?: number;
+  bodyCount?: number;
+  timestampMs: number;
+}
+
+export interface CadAgentSummaryInfo {
+  mode: 'PROMPT_TO_CAD' | 'BLUEPRINT_2D_TO_3D' | 'PAPER_PDF' | 'NEURO_SYMBOLIC_VERIFIED';
+  modelUsed: string;
+  degradedFallback: boolean;
+  turns: number;
+  stepsCommitted: number;
+  rollbacks: number;
+  visualChecks: number;
+  fitChecks: number;
+  durationMs: number;
+}
+
 export interface ExtractedBlueprintSpec {
   schemaVersion: string;
   id: string;
@@ -224,11 +332,109 @@ export interface ExtractedBlueprintSpec {
   reconstructionClockingOffsetDeg: number;
   /** Optional uploaded image data URL for custom blueprints */
   uploadedImageUrl?: string;
+  /** Optional multi-scale orthographic view regions detected on uploaded 2D blueprint */
+  detectedViewRegions?: DetectedViewRegion[];
   /** Optional arbitrary compositional B-Rep CAD program synthesized from vision, DXF, prompt, or PDF paper */
   cadProgram?: CadProgramIR;
+  /** Optional sandboxed parametric Replicad/OpenCASCADE 8.0 JS script for complex curved/truss/multi-body CAD */
+  replicadScript?: string;
+  /** Optional complementary wet fluid-domain Replicad script (from Inverse Fluid-First Co-Design) */
+  fluidReplicadScript?: string;
+  /** Optional explicit numeric parameter overrides passed into Replicad `build(rc, params)` */
+  replicadParams?: Record<string, number>;
+  /** Optional target manufacturing process (updated by Real-Time Process Morphing Compiler) */
+  manufacturingProcess?: string;
+  /** Optional extraction/co-design engineering notes */
+  extractionNotes?: string[];
+  /** Optional metadata for multi-body Replicad code assemblies */
+  replicadEngineMeta?: {
+    multiBody: boolean;
+    bodyNames: string[];
+    scriptSummary: string;
+  };
   /** Optional engineering equations, paper citations, or AI synthesis notes */
   synthesisNotes?: string[];
+  /** Optional tool-calling incremental CAD agent execution trace */
+  agentTrace?: CadAgentTraceItem[];
+  /** Optional summary metrics from the incremental CAD agent run */
+  agentSummary?: CadAgentSummaryInfo;
+  /** Optional formal OpenCASCADE 8.0 B-Rep Proof verification scorecard against prompt requirements */
+  brepProof?: BrepProofReport;
+  /** Optional real 3D kinematic joints for live multi-body mechanism simulation */
+  kinematicJoints?: KinematicJointSpec[];
+  /** Optional Apex Autonomous Engineering Brain report & competing OCCT tournament variants */
+  apexBrain?: ApexBrainReport;
   sourceKind: 'BENCHMARK' | 'VISION_EXTRACT' | 'DXF_VECTOR' | 'PROMPT_SYNTHESIS' | 'PAPER_PDF';
+}
+
+export interface KinematicJointSpec {
+  bodyName: string;
+  kind: 'REVOLUTE' | 'PRISMATIC' | 'FIXED';
+  /** World-space pivot point in mm for REVOLUTE joints */
+  pivotMm: [number, number, number];
+  /** Unit axis for REVOLUTE rotation or unit vector for PRISMATIC stroke */
+  axis: [number, number, number];
+  /** Angular velocity multiplier relative to driver (e.g. +1.0 driver, -16/28 driven gear) */
+  omegaRatio?: number;
+  /** Initial phase angle in degrees for conjugate gear tooth meshing */
+  phaseOffsetDeg?: number;
+  /** Peak stroke distance in mm for PRISMATIC joints */
+  strokeMm?: number;
+  /** Optional orbital parent center for planetary gear revolution */
+  orbitPivotMm?: [number, number, number];
+  /** Optional orbital angular ratio around orbitPivotMm (planetary carrier) */
+  orbitOmegaRatio?: number;
+  /** Human-readable kinematic law */
+  lawLabel: string;
+}
+
+export interface ApexStandardCitation {
+  standard: string;
+  designation: string;
+  appliedRule: string;
+}
+
+export interface ApexAutoRepairNote {
+  issue: string;
+  before: string;
+  after: string;
+  physicsBasis: string;
+}
+
+export interface ApexDesignCandidateSummary {
+  id: 'BASELINE' | 'LIGHTWEIGHT' | 'HIGH_STIFFNESS';
+  label: string;
+  tagline: string;
+  strategyNotes: string[];
+  replicadScript: string;
+  params: Record<string, number>;
+  massGrams: number;
+  volumeCm3: number;
+  faceCount: number;
+  bodyCount: number;
+  pairwiseInterferenceMm3: number;
+  estimatedFos: number;
+  dfmGrade: 'A' | 'B' | 'C';
+  engineeringScore: number;
+  massDeltaPct: number;
+  isWinner: boolean;
+  kinematicJoints?: KinematicJointSpec[];
+}
+
+export interface ApexBrainReport {
+  archetype: string;
+  archetypeLabel: string;
+  summary: string;
+  targetLoadDesc: string;
+  targetFos: number;
+  alloyName: string;
+  yieldMpa: number;
+  standardsApplied: ApexStandardCitation[];
+  physicsEquations: string[];
+  autoRepairs: ApexAutoRepairNote[];
+  candidates: ApexDesignCandidateSummary[];
+  activeCandidateId: 'BASELINE' | 'LIGHTWEIGHT' | 'HIGH_STIFFNESS';
+  totalCompileTimeMs: number;
 }
 
 export interface ConstraintRelation {
@@ -356,6 +562,8 @@ export interface MeshQualityMetrics {
 }
 
 export interface AeroThermalReport {
+  isFlowPart: boolean;
+  hasVanes: boolean;
   nominal: AeroThermalEnvelopeMetrics;
   mmc: AeroThermalEnvelopeMetrics;
   lmc: AeroThermalEnvelopeMetrics;

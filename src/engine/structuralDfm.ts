@@ -72,6 +72,7 @@ export interface MonteCarloBatchReport {
 }
 
 interface AlloyProps {
+  profileName: string;
   cteUmPerMK: number;
   youngsGpa: number;
   poisson: number;
@@ -81,8 +82,9 @@ interface AlloyProps {
 
 function getAlloyProps(material: string): AlloyProps {
   const m = material.toLowerCase();
-  if (m.includes('cucrzr') || m.includes('copper')) {
+  if (m.includes('cucrzr') || m.includes('copper') || m.includes('c18150')) {
     return {
+      profileName: 'CuCrZr (C18150)',
       cteUmPerMK: 16.7,
       youngsGpa: 128,
       poisson: 0.34,
@@ -90,8 +92,9 @@ function getAlloyProps(material: string): AlloyProps {
       yieldSlopePer100K: -22,
     };
   }
-  if (m.includes('ti-6al-4v') || m.includes('titanium')) {
+  if (m.includes('ti-6al') || m.includes('titanium') || m.includes('ti64')) {
     return {
+      profileName: 'Ti-6Al-4V Grade 5',
       cteUmPerMK: 8.6,
       youngsGpa: 114,
       poisson: 0.34,
@@ -99,18 +102,81 @@ function getAlloyProps(material: string): AlloyProps {
       yieldSlopePer100K: -55,
     };
   }
-  // Inconel 718 default
+  if (m.includes('7075')) {
+    return {
+      profileName: '7075-T6 Aluminum',
+      cteUmPerMK: 23.4,
+      youngsGpa: 71.7,
+      poisson: 0.33,
+      yieldAt293Mpa: 503,
+      yieldSlopePer100K: -85,
+    };
+  }
+  if (m.includes('alsi10mg')) {
+    return {
+      profileName: 'AlSi10Mg (LPBF Aluminum)',
+      cteUmPerMK: 20.5,
+      youngsGpa: 70,
+      poisson: 0.33,
+      yieldAt293Mpa: 240,
+      yieldSlopePer100K: -45,
+    };
+  }
+  if (m.includes('6061') || m.includes('aluminum') || m.includes('aluminium')) {
+    return {
+      profileName: '6061-T6 Aluminum',
+      cteUmPerMK: 23.6,
+      youngsGpa: 69,
+      poisson: 0.33,
+      yieldAt293Mpa: 276,
+      yieldSlopePer100K: -50,
+    };
+  }
+  if (m.includes('316') || m.includes('304') || m.includes('stainless') || m.includes('1.4404') || m.includes('1.4301')) {
+    return {
+      profileName: '316L Stainless Steel',
+      cteUmPerMK: 16.0,
+      youngsGpa: 193,
+      poisson: 0.29,
+      yieldAt293Mpa: 290,
+      yieldSlopePer100K: -24,
+    };
+  }
+  if (m.includes('4140') || m.includes('4340') || m.includes('steel') || m.includes('c45') || m.includes('s355')) {
+    return {
+      profileName: '4140 Alloy Steel',
+      cteUmPerMK: 12.2,
+      youngsGpa: 205,
+      poisson: 0.29,
+      yieldAt293Mpa: 655,
+      yieldSlopePer100K: -35,
+    };
+  }
+  if (m.includes('inconel') || m.includes('718') || m.includes('625') || m.includes('ni')) {
+    return {
+      profileName: 'Inconel 718 Superalloy',
+      cteUmPerMK: 13.0,
+      youngsGpa: 205,
+      poisson: 0.29,
+      yieldAt293Mpa: 1035,
+      yieldSlopePer100K: -28,
+    };
+  }
+  // Safe conservative structural steel fallback (NEVER silently assume Inconel 1035 MPa!)
   return {
-    cteUmPerMK: 13.0,
-    youngsGpa: 205,
+    profileName: 'General Engineering Steel (Conservative Fallback)',
+    cteUmPerMK: 12.5,
+    youngsGpa: 200,
     poisson: 0.29,
-    yieldAt293Mpa: 1035,
-    yieldSlopePer100K: -28,
+    yieldAt293Mpa: 310,
+    yieldSlopePer100K: -25,
   };
 }
 
 /**
- * Lamé thick-walled cylinder stress + thermal gradient stress + cryogenic/hot thermal expansion.
+ * 1D Lamé thick-walled cylinder stress + thermal gradient stress + cryogenic/hot thermal expansion.
+ * Strictly part-type aware: solid ambient mechanical parts are evaluated at ambient mechanical load
+ * without fabricating high-pressure vessel hoop stress from unrelated dimensions.
  */
 export function computeStructuralThermalFea(
   spec: ExtractedBlueprintSpec,
@@ -120,18 +186,28 @@ export function computeStructuralThermalFea(
   const op = spec.operatingConditions;
   const alloy = getAlloyProps(spec.material);
 
-  const ri = f.shroud_id / 2;
-  const ro = f.shroud_od / 2;
-  const pMpa = op.designPressureBar * 0.1;
+  const isAmbientMechanical =
+    spec.partFamily === 'precision_lathe_spool' ||
+    ((op.designPressureBar ?? 1.013) <= 1.5 && (op.massFlowKgS ?? 0) <= 0.001);
 
-  // Lamé max hoop stress at inner shroud wall: sigma_theta = P * (ro^2 + ri^2) / (ro^2 - ri^2)
+  const designPressureBar = op.designPressureBar ?? 1.013;
+  const ri = Math.max(2, (f.shroud_id || f.hub_bore || 10) / 2);
+  const ro = Math.max(ri + 2, (f.shroud_od || f.flange_od || 30) / 2);
+  const pMpa = Math.max(0, designPressureBar - 1.013) * 0.1;
+
+  // Lamé max hoop stress at inner wall: only applies to pressurized vessels/housings
   const k2 = (ro * ro) / Math.max(1, ri * ri);
-  const lameHoopStressMpa = pMpa * ((k2 + 1) / Math.max(0.08, k2 - 1));
-  const lameRadialStressMpa = -pMpa;
+  const lameHoopStressMpa = isAmbientMechanical
+    ? 0
+    : pMpa * ((k2 + 1) / Math.max(0.08, k2 - 1));
+  const lameRadialStressMpa = isAmbientMechanical ? 0 : -pMpa;
 
-  // Through-wall thermal gradient stress (assuming modest 35K–95K wall Delta-T based on T_inlet)
-  const deltaTFromAmbient = op.inletTempK - 293.15;
-  const wallGradK = Math.min(110, Math.abs(deltaTFromAmbient) * 0.18 + 12);
+  // Through-wall thermal gradient stress
+  const inletTempK = op.inletTempK ?? 298;
+  const deltaTFromAmbient = inletTempK - 293.15;
+  const wallGradK = isAmbientMechanical
+    ? Math.abs(deltaTFromAmbient) * 0.1
+    : Math.min(110, Math.abs(deltaTFromAmbient) * 0.18 + 12);
   const thermalStressMpa =
     (alloy.youngsGpa * 1000 * (alloy.cteUmPerMK * 1e-6) * wallGradK) /
     (2 * (1 - alloy.poisson));
@@ -146,29 +222,35 @@ export function computeStructuralThermalFea(
 
   // Temperature-dependent yield strength (cryo boosts yield, hot reduces yield)
   const yieldStrengthAtTempMpa = Math.max(
-    140,
+    110,
     alloy.yieldAt293Mpa + (deltaTFromAmbient / 100) * alloy.yieldSlopePer100K,
   );
-  const factorOfSafety = yieldStrengthAtTempMpa / Math.max(1, vonMisesStressMpa);
+  const factorOfSafety =
+    vonMisesStressMpa < 0.5
+      ? 99.0
+      : Math.min(99.0, yieldStrengthAtTempMpa / vonMisesStressMpa);
 
   // Thermal expansion / cryogenic contraction delta D = alpha * D * (T_op - 293.15)
+  const outerDiaMm = f.shroud_od || f.flange_od || 40;
+  const innerDiaMm = f.hub_od || f.hub_bore || 10;
   const shroudThermalShiftMm =
-    (alloy.cteUmPerMK * 1e-6) * f.shroud_od * deltaTFromAmbient;
+    (alloy.cteUmPerMK * 1e-6) * outerDiaMm * deltaTFromAmbient;
   const hubThermalShiftMm =
-    (alloy.cteUmPerMK * 1e-6) * f.hub_od * deltaTFromAmbient;
+    (alloy.cteUmPerMK * 1e-6) * innerDiaMm * deltaTFromAmbient;
   const clearanceChangeMm =
-    (alloy.cteUmPerMK * 1e-6) * (f.shroud_id - f.hub_od) * deltaTFromAmbient;
+    (alloy.cteUmPerMK * 1e-6) * Math.max(0, (f.shroud_id || outerDiaMm) - innerDiaMm) * deltaTFromAmbient;
 
-  const thermalNote =
-    deltaTFromAmbient < -50
-      ? `Cryogenic contraction shrinks outer shroud by ${Math.abs(shroudThermalShiftMm).toFixed(3)} mm — verify C-seal preload & flange bolt torque.`
+  const thermalNote = isAmbientMechanical
+    ? `Ambient mechanical part (${alloy.profileName}, σy = ${yieldStrengthAtTempMpa.toFixed(0)} MPa). Export AP242 STEP + ANSYS/CalculiX deck for 3D bearing/bolt contact FEA.`
+    : deltaTFromAmbient < -50
+      ? `Cryogenic contraction shrinks outer diameter by ${Math.abs(shroudThermalShiftMm).toFixed(3)} mm (${alloy.profileName}) — verify C-seal preload & flange bolt torque.`
       : deltaTFromAmbient > 120
-        ? `Hot gas thermal growth expands shroud by +${shroudThermalShiftMm.toFixed(3)} mm — maintain >= ${(shroudThermalShiftMm * 1.4).toFixed(3)} mm casing slip clearance.`
-        : 'Near-ambient thermal expansion within standard ISO H7/g6 slip fit.';
+        ? `Hot gas thermal growth expands outer wall by +${shroudThermalShiftMm.toFixed(3)} mm (${alloy.profileName}) — maintain >= ${(shroudThermalShiftMm * 1.4).toFixed(3)} mm casing slip clearance.`
+        : `Near-ambient thermal expansion within standard ISO H7/g6 slip fit (${alloy.profileName}).`;
 
   return {
-    alloyName: spec.material,
-    operatingTempK: op.inletTempK,
+    alloyName: `${spec.material} [${alloy.profileName}]`,
+    operatingTempK: inletTempK,
     yieldStrengthAtTempMpa: Number(yieldStrengthAtTempMpa.toFixed(0)),
     lameHoopStressMpa: Number(lameHoopStressMpa.toFixed(1)),
     lameRadialStressMpa: Number(lameRadialStressMpa.toFixed(1)),
@@ -193,12 +275,13 @@ export function computeRadialAeroProfile(
 ): RadialAeroReport {
   const f = getFeatureMap(spec, envelope);
   const op = spec.operatingConditions;
-  const rHub = f.hub_od / 2;
-  const rShroud = f.shroud_id / 2;
-  const alphaRad = (f.vane_exit_angle * Math.PI) / 180;
+  const rHub = (f.hub_od || 10) / 2;
+  const rShroud = Math.max(rHub + 4, (f.shroud_id || 36) / 2);
+  const alphaRad = ((f.vane_exit_angle || 0) * Math.PI) / 180;
 
   const grossAreaM2 = Math.PI * Math.max(10, rShroud ** 2 - rHub ** 2) * 1e-6;
-  const vMean = op.massFlowKgS / Math.max(1e-6, op.fluidDensityKgM3 * grossAreaM2);
+  const density = op.fluidDensityKgM3 || 1.225;
+  const vMean = (op.massFlowKgS || 0) / Math.max(1e-6, density * grossAreaM2);
 
   const hubRatio = Math.min(0.9, Math.max(0.15, rHub / Math.max(rHub + 1, rShroud)));
   const swirlNumber =
@@ -211,15 +294,12 @@ export function computeRadialAeroProfile(
   for (let i = 0; i < count; i++) {
     const rNorm = i / (count - 1);
     const radiusMm = rHub + (rShroud - rHub) * rNorm;
-    // Boundary layer wake deficit near hub (rNorm=0) & shroud (rNorm=1)
     const wallFactor = 0.58 + 0.54 * Math.sin(Math.PI * Math.pow(rNorm, 0.85));
     const vz = vMean * wallFactor;
-    // Blended free/forced vortex swirl distribution
     const vTheta = vz * Math.tan(alphaRad) * (0.78 + 0.36 * rNorm);
-    // Radial equilibrium dp/dr = rho * Vtheta^2 / r
     const radialPressRiseBar =
-      (op.fluidDensityKgM3 * vTheta * vTheta * (rNorm - 0.5) * 0.45) / 1e5;
-    const pStaticBar = op.designPressureBar + radialPressRiseBar;
+      (density * vTheta * vTheta * (rNorm - 0.5) * 0.45) / 1e5;
+    const pStaticBar = (op.designPressureBar ?? 1.013) + radialPressRiseBar;
 
     stations.push({
       rNorm: Number(rNorm.toFixed(2)),
@@ -230,41 +310,105 @@ export function computeRadialAeroProfile(
     });
   }
 
-  const vortexBreakdownDetected = swirlNumber >= 0.6;
+  const vortexBreakdownDetected = swirlNumber >= 0.6 && vMean > 0.5;
   return {
     stations,
     swirlNumber: Number(swirlNumber.toFixed(3)),
     vortexBreakdownDetected,
-    recirculationNote: vortexBreakdownDetected
-      ? `S = ${swirlNumber.toFixed(2)} >= 0.60: Strong Central Toroidal Recirculation Zone (CTRZ) stabilizes flame anchoring.`
-      : `S = ${swirlNumber.toFixed(2)} < 0.60: Weak swirl regime — axial jet without central vortex breakdown bubble.`,
+    recirculationNote:
+      vMean <= 0.5
+        ? 'No internal swirl flow specified — radial profile inactive for this mechanical part.'
+        : vortexBreakdownDetected
+          ? `S = ${swirlNumber.toFixed(2)} >= 0.60: Strong Central Toroidal Recirculation Zone (CTRZ) stabilizes flame anchoring.`
+          : `S = ${swirlNumber.toFixed(2)} < 0.60: Weak swirl regime — axial jet without central vortex breakdown bubble.`,
   };
+}
+
+function computeOcctOverhangAreaPct(
+  occtMesh: import('./occtTypes').OcctTessellatedMesh,
+  buildAxis: BuildAxis,
+): number {
+  const verts = occtMesh.vertices;
+  const tris = occtMesh.triangles;
+  const bVec: [number, number, number] =
+    buildAxis === 'Z_POS' ? [0, 0, 1] : buildAxis === 'Z_NEG' ? [0, 0, -1] : [1, 0, 0];
+  let totalArea = 0;
+  let overhangArea = 0;
+  let minBuildCoord = Infinity;
+
+  const vertCount = Math.floor(verts.length / 3);
+  for (let i = 0; i < vertCount; i++) {
+    const coord = verts[i * 3] * bVec[0] + verts[i * 3 + 1] * bVec[1] + verts[i * 3 + 2] * bVec[2];
+    if (coord < minBuildCoord) minBuildCoord = coord;
+  }
+
+  const triCount = Math.floor(tris.length / 3);
+  for (let t = 0; t < triCount; t++) {
+    const i0 = tris[t * 3] * 3;
+    const i1 = tris[t * 3 + 1] * 3;
+    const i2 = tris[t * 3 + 2] * 3;
+    if (i0 + 2 >= verts.length || i1 + 2 >= verts.length || i2 + 2 >= verts.length) continue;
+    const ux = verts[i1] - verts[i0], uy = verts[i1 + 1] - verts[i0 + 1], uz = verts[i1 + 2] - verts[i0 + 2];
+    const vx = verts[i2] - verts[i0], vy = verts[i2 + 1] - verts[i0 + 1], vz = verts[i2 + 2] - verts[i0 + 2];
+    const nx = uy * vz - uz * vy;
+    const ny = uz * vx - ux * vz;
+    const nz = ux * vy - uy * vx;
+    const doubleArea = Math.hypot(nx, ny, nz);
+    if (doubleArea < 1e-8) continue;
+    const area = doubleArea * 0.5;
+    totalArea += area;
+
+    // Ignore faces resting directly on the build plate (within 0.6 mm of minBuildCoord)
+    const cx = (verts[i0] + verts[i1] + verts[i2]) / 3;
+    const cy = (verts[i0 + 1] + verts[i1 + 1] + verts[i2 + 1]) / 3;
+    const cz = (verts[i0 + 2] + verts[i1 + 2] + verts[i2 + 2]) / 3;
+    const cBuild = cx * bVec[0] + cy * bVec[1] + cz * bVec[2];
+    if (cBuild - minBuildCoord < 0.6) continue;
+
+    const dot = (nx * bVec[0] + ny * bVec[1] + nz * bVec[2]) / doubleArea;
+    if (dot < -0.7071) {
+      overhangArea += area;
+    }
+  }
+  return totalArea > 0 ? Number(((overhangArea / totalArea) * 100).toFixed(1)) : 0;
 }
 
 /**
  * Aerospace DFM & Metal Additive (LPBF / DMLS / 5-Axis CNC) Manufacturability Audit.
+ * Computes real < 45° overhang area directly from the live OpenCASCADE triangle mesh normals.
  */
 export function computeDfmAudit(
   spec: ExtractedBlueprintSpec,
   buildAxis: BuildAxis = 'Z_POS',
   envelope: ToleranceEnvelope = 'NOMINAL',
+  occtMesh?: import('./occtTypes').OcctTessellatedMesh | null,
 ): DfmPrintabilityReport {
   const f = getFeatureMap(spec, envelope);
-  const mesh = buildParametricTriangleMesh(spec, envelope);
-  const overhangAreaPercent = mesh.properties.overhangAreaPercent[buildAxis];
+  const overhangAreaPercent =
+    occtMesh && occtMesh.triangles.length >= 3
+      ? computeOcctOverhangAreaPct(occtMesh, buildAxis)
+      : buildParametricTriangleMesh(spec, envelope).properties.overhangAreaPercent[buildAxis];
 
-  const shroudWall = (f.shroud_od - f.shroud_id) / 2;
-  const hubWall = (f.hub_od - f.hub_bore) / 2;
-  const minWallMm = Number(Math.min(shroudWall, hubWall, f.vane_thickness).toFixed(2));
-  const boreLdRatio = Number((f.axial_length / Math.max(1, f.hub_bore)).toFixed(2));
-  const powderEscapeAreaMm2 = Number(
-    (
-      Math.PI * Math.max(4, (f.shroud_id / 2) ** 2 - (f.hub_od / 2) ** 2) /
-      Math.max(1, f.vane_count)
-    ).toFixed(1),
+  const isLatheOrCustom =
+    spec.partFamily === 'precision_lathe_spool' || spec.partFamily === 'custom_program';
+  const shroudWall = Math.max(0.8, ((f.shroud_od || 30) - (f.shroud_id || 15)) / 2);
+  const hubWall = Math.max(0.8, ((f.hub_od || 12) - (f.hub_bore || 4)) / 2);
+  const minWallMm = Number(
+    Math.min(shroudWall, hubWall, f.vane_thickness > 0 ? f.vane_thickness : 2.5).toFixed(2),
   );
+  const boreLdRatio = Number(
+    ((f.axial_length || 40) / Math.max(2, f.hub_bore || 6)).toFixed(2),
+  );
+  const powderEscapeAreaMm2 = isLatheOrCustom
+    ? Number((Math.PI * Math.pow(Math.max(2, (f.hub_bore || 8) / 2), 2)).toFixed(1))
+    : Number(
+        (
+          Math.PI *
+          Math.max(4, ((f.shroud_id || 30) / 2) ** 2 - ((f.hub_od || 12) / 2) ** 2) /
+          Math.max(1, f.vane_count || 6)
+        ).toFixed(1),
+      );
 
-  // Enclosed helical vanes > 45 deg exit angle create self-supporting challenges in +Z LPBF
   const internalSupportTrapRisk =
     (spec.partFamily === 'axial_swirler' && f.vane_exit_angle > 48 && buildAxis === 'Z_POS') ||
     overhangAreaPercent > 18;
@@ -279,46 +423,46 @@ export function computeDfmAudit(
       status: overhangAreaPercent <= 12 ? 'PASS' : overhangAreaPercent <= 18 ? 'WARN' : 'FAIL',
       detail:
         buildAxis === 'Z_POS'
-          ? 'Build axis +Z aligns mounting flange flush to baseplate, minimizing internal support structures.'
-          : 'Alternate build axis increases support removal burden on internal fluid surfaces.',
+          ? 'Measured from live 3D surface normals against +Z build vector (excluding build-plate base faces).'
+          : 'Alternate build orientation evaluated from live 3D surface normals.',
     },
     {
       id: 'DFM-02',
       category: 'LPBF_AM',
-      label: 'Internal Support Trap Check',
-      measured: internalSupportTrapRisk ? 'Risk Detected' : 'Self-Supporting',
+      label: isLatheOrCustom ? 'Downskin Support Access Check' : 'Internal Support Trap Check',
+      measured: internalSupportTrapRisk ? 'Risk Detected' : 'Accessible / Self-Supporting',
       limit: 'Zero trapped supports',
       status: internalSupportTrapRisk ? 'WARN' : 'PASS',
       detail: internalSupportTrapRisk
-        ? `Vane exit angle (${f.vane_exit_angle}°) approaches LPBF self-supporting overhang limit inside enclosed shroud.`
-        : 'All enclosed swirl vane passages stay self-supporting with zero unremovable internal supports.',
+        ? 'Downward-facing surfaces > 18% area require breakaway LPBF supports or CNC turning.'
+        : 'All external/internal features remain self-supporting or accessible for CNC post-machining.',
     },
     {
       id: 'DFM-03',
       category: 'LPBF_AM',
-      label: 'Minimum Thin Wall / Vane Gauge',
+      label: 'Minimum Feature Wall Gauge',
       measured: `${minWallMm.toFixed(2)} mm`,
       limit: '>= 0.80 mm',
       status: minWallMm >= 1.2 ? 'PASS' : minWallMm >= 0.8 ? 'WARN' : 'FAIL',
-      detail: 'Verifies laser melt-pool thermal distortion margin for thin blades and shroud walls.',
+      detail: 'Checks minimum wall section against CNC deflection and LPBF thermal distortion limits.',
     },
     {
       id: 'DFM-04',
-      category: 'LPBF_AM',
-      label: 'Powder Evacuation Channel Area',
-      measured: `${powderEscapeAreaMm2} mm²/ch`,
-      limit: '>= 25.0 mm²',
-      status: powderEscapeAreaMm2 >= 25 ? 'PASS' : 'FAIL',
-      detail: 'Ensures trapped unsintered metal powder drains cleanly during ultrasonic depowdering.',
-    },
-    {
-      id: 'DFM-05',
       category: 'CNC_5AXIS',
-      label: 'Post-Machining Bore L/D Ratio',
+      label: 'Primary Bore L/D Ratio',
       measured: `${boreLdRatio}:1`,
       limit: '<= 6.0:1',
       status: boreLdRatio <= 4.5 ? 'PASS' : boreLdRatio <= 6.0 ? 'WARN' : 'FAIL',
-      detail: 'Checks pilot bore finish-boring bar deflection and chatter stability.',
+      detail: 'Checks pilot/axial bore boring-bar deflection and chip evacuation margin.',
+    },
+    {
+      id: 'DFM-05',
+      category: 'LPBF_AM',
+      label: 'Powder Escape / Depowdering Aperture',
+      measured: `${powderEscapeAreaMm2.toFixed(1)} mm²`,
+      limit: '>= 15.0 mm²',
+      status: powderEscapeAreaMm2 >= 25 ? 'PASS' : powderEscapeAreaMm2 >= 15 ? 'WARN' : 'FAIL',
+      detail: 'Verifies open cross-section for unfused metal powder evacuation and boroscope inspection.',
     },
   ];
 

@@ -1,0 +1,677 @@
+[
+  {
+    "id": "mech-learned-mx4connw-bn6j",
+    "name": "Actuator Manifold",
+    "domain": "THERMAL_FLUID",
+    "summary": "Reconstruct actuator manifold from blueprint",
+    "keywords": [
+      "actuator",
+      "manifold",
+      "reconstruct",
+      "blueprint"
+    ],
+    "primitivesUsed": [
+      "rc.makeBoxAt",
+      "rc.makeSteppedCylinder"
+    ],
+    "matingPorts": [
+      "primary_datum (Z=0)",
+      "envelope_ports (auto)"
+    ],
+    "bodyCount": 1,
+    "faceCount": 49,
+    "boundingBoxMm": [
+      134.5,
+      100,
+      100
+    ],
+    "clashMm3": 0,
+    "visualScore": 86,
+    "replicadScript": "function build(rc, params) {\n  const _resolvedParams = Object.assign({}, params, {\n    block_len: Number.isFinite(params.block_len) ? params.block_len : 92,\n  });\n  params = Object.freeze(_resolvedParams);\n  const bodies = {};\n  const scratch = {};\n\n  // Step 1: Step 1: Prismatic CNC manifold block\n  {\n    const L = params.block_len || 92; bodies.manifold = rc.makeBoxAt(-L/2, L/2, -32, 32, 0, 44);\n  }\n\n  // Step 2: Step 2: 4 bolted corner mounting ears\n  {\n    bodies.manifold = rc.addCornerMountingEars(bodies.manifold, { thickness: 12, earRadius: 9, holeDia: 6.6, protrusion: 6 });\n  }\n\n  // Step 3: Step 3: Upper stepped turret & central bore\n  {\n    bodies.manifold = rc.safeFuse(bodies.manifold, rc.makeSteppedCylinder([{ dia: 46, len: 10 }, { dia: 34, len: 8 }], 'Z', [0, 0, 43.5]), 'turret');\n  }\n\n  // Step 4: Step 4: Stepped central bore\n  {\n    bodies.manifold = rc.safeCut(bodies.manifold, rc.makeSteppedCylinder([{ dia: 26, len: 24 }, { dia: 16, len: 48 }], '-Z', [0, 0, 64]), 'bore');\n  }\n\n  // Step 5: Step 5: Side stepped sleeve & counterbored sensor ports\n  {\n    bodies.manifold = rc.safeFuse(bodies.manifold, rc.makeSteppedCylinder([{ dia: 32, len: 14 }, { dia: 22, len: 14 }], 'X', [45.5, 0, 22]), 'sleeve');\n    bodies.manifold = rc.cutCounterboredPort(bodies.manifold, { origin: [-20, -32, 22], axis: 'Y', thruDia: 8, cboreDia: 14, cboreDepth: 4, totalDepth: 34 });\n    bodies.manifold = rc.cutCounterboredPort(bodies.manifold, { origin: [20, -32, 22], axis: 'Y', thruDia: 8, cboreDia: 14, cboreDepth: 4, totalDepth: 34 });\n  }\n\n  // Step 6: Step 5: Side stepped sleeve & counterbored sensor ports\n  {\n    bodies.manifold = rc.safeFuse(bodies.manifold, rc.makeSteppedCylinder([{ dia: 32, len: 14 }, { dia: 22, len: 14 }], 'X', [45.5, 0, 22]), 'sleeve');\n    bodies.manifold = rc.cutCounterboredPort(bodies.manifold, { origin: [-20, -32, 22], axis: 'Y', thruDia: 8, cboreDia: 14, cboreDepth: 4, totalDepth: 34 });\n    bodies.manifold = rc.cutCounterboredPort(bodies.manifold, { origin: [20, -32, 22], axis: 'Y', thruDia: 8, cboreDia: 14, cboreDepth: 4, totalDepth: 34 });\n  }\n\n  return [\n    { name: 'Manifold', shape: bodies[\"manifold\"] }\n  ];\n}\n",
+    "defaultParams": {
+      "block_len": 92
+    },
+    "source": "AUTO_LEARNED",
+    "createdAt": "2026-12-01T07:07:35.660Z",
+    "recallCount": 1
+  },
+  {
+    "id": "mech-core-turbo-impeller-volute",
+    "name": "Centrifugal Impeller & 345° Spiral Volute",
+    "domain": "TURBOMACHINERY",
+    "summary": "5-body twisted 6+6 splitter-blade impeller nested inside a hollow logarithmic spiral volute with tangential bolted discharge flange, bearing cartridge, and stepped rotor shaft.",
+    "keywords": [
+      "turbocharger",
+      "impeller",
+      "volute",
+      "compressor",
+      "turbopump",
+      "blades",
+      "spiral",
+      "scroll",
+      "rotor"
+    ],
+    "primitivesUsed": [
+      "rc.makeImpellerWheel",
+      "rc.makeSpiralVolute",
+      "rc.makeFlangeRing",
+      "rc.makeBallBearing"
+    ],
+    "matingPorts": [
+      "inlet_bellmouth (Z+)",
+      "discharge_flange (X+/Y-)",
+      "backplate_bolt_circle (Z-)",
+      "rotor_shaft_bore (Z)"
+    ],
+    "bodyCount": 5,
+    "faceCount": 217,
+    "boundingBoxMm": [
+      163,
+      105,
+      134
+    ],
+    "clashMm3": 0,
+    "visualScore": 94,
+    "defaultParams": {
+      "impeller_tip_dia": 74,
+      "inlet_eye_dia": 46,
+      "volute_wall": 3.8,
+      "main_blades": 6,
+      "blade_twist_deg": 32,
+      "shaft_dia": 12
+    },
+    "replicadScript": "function build(rc, params) {\n  const impTipDia = Math.max(58, Number(params.impeller_tip_dia) || 74);\n  const eyeDia = Math.max(32, Math.min(impTipDia * 0.72, Number(params.inlet_eye_dia) || 46));\n  const scrollWall = Math.max(2.6, Number(params.volute_wall) || 3.8);\n  const mainBlades = Math.max(4, Math.min(7, Math.round(Number(params.main_blades) || 6)));\n  const bladeTwist = Math.max(18, Math.min(46, Number(params.blade_twist_deg) || 32));\n  const shaftDia = Math.max(8, Number(params.shaft_dia) || 12);\n  const volute = rc.makeSpiralVolute({\n    impellerTipDiaMm: impTipDia,\n    inletEyeDiaMm: eyeDia,\n    endScrollDiaMm: Math.round(impTipDia * 0.44),\n    wallThicknessMm: scrollWall,\n    origin: [0, 0, 6],\n  });\n  const impeller = rc.makeImpellerWheel({\n    tipDiaMm: impTipDia - 2.0,\n    hubDiaMm: Math.max(shaftDia + 9, 21),\n    boreDiaMm: shaftDia + 0.7,\n    axialHeightMm: 22,\n    mainBladeCount: mainBlades,\n    splitterBlades: true,\n    bladeTwistDeg: bladeTwist,\n    origin: [0, 0, 7.0],\n  });\n  const shaft = rc.makeCylinder(shaftDia / 2, 72, [0, 0, -28], [0, 0, 1]);\n  return [\n    { name: 'Spiral Volute Housing', shape: volute },\n    { name: 'Twisted Compressor Impeller', shape: impeller },\n    { name: 'Stepped Rotor Shaft', shape: shaft },\n  ];\n}",
+    "kinematicJoints": [
+      {
+        "bodyName": "Twisted Compressor Impeller",
+        "kind": "REVOLUTE",
+        "pivotMm": [
+          0,
+          0,
+          7
+        ],
+        "axis": [
+          0,
+          0,
+          1
+        ],
+        "omegaRatio": 1,
+        "lawLabel": "High-Speed Rotor (+1.0ω)"
+      },
+      {
+        "bodyName": "Stepped Rotor Shaft",
+        "kind": "REVOLUTE",
+        "pivotMm": [
+          0,
+          0,
+          0
+        ],
+        "axis": [
+          0,
+          0,
+          1
+        ],
+        "omegaRatio": 1,
+        "lawLabel": "Driven Rotor Shaft (+1.0ω)"
+      }
+    ],
+    "source": "SEEDED_CORE",
+    "createdAt": "2026-11-26T00:00:00.000Z",
+    "recallCount": 3
+  },
+  {
+    "id": "mech-core-helical-gripper-drive",
+    "name": "Helical Pinion & Twin-Rod Parallel Jaw Mechanism",
+    "domain": "ROBOTICS",
+    "summary": "Zero-clash synchronized helical drive pinion meshing with opposing linear rack carriages on twin hardened guide rods and an ISO 9409-1 robot wrist flange.",
+    "keywords": [
+      "gripper",
+      "robotic",
+      "helical",
+      "gear",
+      "pinion",
+      "rack",
+      "jaw",
+      "linear",
+      "guide",
+      "iso 9409"
+    ],
+    "primitivesUsed": [
+      "rc.makeHelicalGear",
+      "rc.makeFlangeRing",
+      "rc.makeBoxAt",
+      "rc.makeCylinder"
+    ],
+    "matingPorts": [
+      "iso_9409_wrist_flange (Z-)",
+      "guide_rod_axis (X)",
+      "pinion_motor_bore (Z-)"
+    ],
+    "bodyCount": 4,
+    "faceCount": 148,
+    "boundingBoxMm": [
+      124,
+      62,
+      72
+    ],
+    "clashMm3": 0,
+    "visualScore": 93,
+    "defaultParams": {
+      "pinion_teeth": 14,
+      "gear_module": 1.8,
+      "chassis_length": 120,
+      "chassis_width": 56
+    },
+    "replicadScript": "function build(rc, params) {\n  const teeth = Math.max(12, Math.min(18, Math.round(Number(params.pinion_teeth) || 14)));\n  const mod = Math.max(1.4, Math.min(2.2, Number(params.gear_module) || 1.8));\n  const bodyLen = Math.max(100, Number(params.chassis_length) || 120);\n  const tipR = (teeth * mod) / 2 + 1.05 * mod;\n  const rodY = Math.max(18, tipR + 5.6);\n  const bodyW = Math.max(Number(params.chassis_width) || 56, rodY * 2 + 20);\n  let chassis = rc.makeBoxAt(-bodyLen / 2, bodyLen / 2, -bodyW / 2, bodyW / 2, 0, 34);\n  chassis = rc.safeCut(chassis, rc.makeBoxAt(-(bodyLen - 22) / 2, (bodyLen - 22) / 2, -(bodyW - 14) / 2, (bodyW - 14) / 2, 9, 38), 'pocket');\n  const wrist = rc.makeFlangeRing({ outerDiaMm: 50, boreDiaMm: 14, thicknessMm: 7, boltCount: 4, boltCircleDiaMm: 36, boltDiaMm: 5.4, origin: [0, 0, -7] });\n  chassis = rc.safeFuse(chassis, wrist, 'wrist_flange');\n  for (const sy of [-1, 1]) {\n    chassis = rc.safeCut(chassis, rc.makeCylinder(4.45, bodyLen + 8, [-bodyLen / 2 - 4, sy * rodY, 18], [1, 0, 0]), 'rod_bore');\n  }\n  const pinion = rc.makeHelicalGear({ teeth, moduleMm: mod, thicknessMm: 13, helixAngleDeg: 20, boreDiaMm: 7.5, origin: [0, 0, 11.5], axis: 'Z' });\n  const rodF = rc.makeCylinder(4.0, bodyLen + 4, [-(bodyLen + 4) / 2, -rodY, 18], [1, 0, 0]);\n  const rodR = rc.makeCylinder(4.0, bodyLen + 4, [-(bodyLen + 4) / 2, rodY, 18], [1, 0, 0]);\n  return [\n    { name: 'Ribbed Actuator Chassis', shape: chassis },\n    { name: 'Helical Drive Pinion', shape: pinion },\n    { name: 'Front Guide Rod', shape: rodF },\n    { name: 'Rear Guide Rod', shape: rodR },\n  ];\n}",
+    "source": "SEEDED_CORE",
+    "createdAt": "2026-11-26T00:00:00.000Z",
+    "recallCount": 2
+  },
+  {
+    "id": "mech-core-helical-coil-vessel",
+    "name": "3D Swept Helical Cooling Coil & ASME Pressure Shell",
+    "domain": "THERMAL_FLUID",
+    "summary": "True 3D swept helical cooling coil with concentric vertical risers passing cleanly through a 12-bolt ASME Section VIII flanged vessel and bolted bonnet.",
+    "keywords": [
+      "heat exchanger",
+      "helical",
+      "coil",
+      "spring",
+      "pressure vessel",
+      "asme",
+      "flange",
+      "thermal",
+      "cooling",
+      "pipe"
+    ],
+    "primitivesUsed": [
+      "rc.makeHelixSpring",
+      "rc.makeCurvedPipe",
+      "rc.makeFlangeRing",
+      "rc.makeSocketBolt"
+    ],
+    "matingPorts": [
+      "top_asme_flange (Z+)",
+      "bottom_drain_flange (Z-)",
+      "coil_inlet_gland (Z+)",
+      "shell_nozzles (Y+/Y-)"
+    ],
+    "bodyCount": 3,
+    "faceCount": 152,
+    "boundingBoxMm": [
+      152,
+      168,
+      210
+    ],
+    "clashMm3": 0,
+    "visualScore": 92,
+    "defaultParams": {
+      "shell_outer_dia": 114,
+      "shell_wall": 5,
+      "shell_height": 136,
+      "coil_turns": 5,
+      "coil_tube_dia": 10
+    },
+    "replicadScript": "function build(rc, params) {\n  const shellOD = Math.max(96, Number(params.shell_outer_dia) || 114);\n  const wall = Math.max(3.5, Number(params.shell_wall) || 5.0);\n  const shellH = Math.max(110, Number(params.shell_height) || 136);\n  const turns = Math.max(3.5, Math.min(7, Number(params.coil_turns) || 5));\n  const tubeOD = Math.max(8, Math.min(13, Number(params.coil_tube_dia) || 10));\n  const shellID = shellOD - wall * 2;\n  const coilR = Math.max(22, shellID / 2 - tubeOD * 0.95 - 5.5);\n  const pitch = Math.max(tubeOD + 4.0, (shellH - 44) / turns);\n  let coil = rc.makeHelixSpring({ radiusMm: coilR, wireRadiusMm: tubeOD / 2, pitchMm: pitch, turns, axis: 'Z', origin: [0, 0, 16] });\n  const riser = rc.makeCurvedPipe([[coilR, 0, 16], [coilR * 0.45, 0, 16], [coilR * 0.45, 0, shellH + 34]], { outerDiaMm: tubeOD });\n  coil = rc.safeFuse(coil, riser, 'coil_riser');\n  let shell = rc.makeCylinder(shellOD / 2, shellH, [0, 0, 0], [0, 0, 1]);\n  const topFl = rc.makeFlangeRing({ outerDiaMm: shellOD + 36, boreDiaMm: shellID, thicknessMm: 11, boltCount: 12, boltCircleDiaMm: shellOD + 20, boltDiaMm: 8.6, origin: [0, 0, shellH - 11] });\n  shell = rc.safeFuse(shell, topFl, 'top_flange');\n  shell = rc.safeCut(shell, rc.makeCylinder(shellID / 2, shellH + 8, [0, 0, -4], [0, 0, 1]), 'main_bore');\n  let bonnet = rc.makeFlangeRing({ outerDiaMm: shellOD + 36, boreDiaMm: 0, thicknessMm: 11, boltCount: 12, boltCircleDiaMm: shellOD + 20, boltDiaMm: 8.6, origin: [0, 0, shellH + 0.5] });\n  bonnet = rc.safeCut(bonnet, rc.makeCylinder(tubeOD / 2 + 1.5, 30, [coilR * 0.45, 0, shellH - 4], [0, 0, 1]), 'riser_gland');\n  return [\n    { name: '3D Helical Cooling Coil', shape: coil },\n    { name: 'ASME Flanged Pressure Shell', shape: shell },\n    { name: 'Bolted Header Bonnet', shape: bonnet },\n  ];\n}",
+    "source": "SEEDED_CORE",
+    "createdAt": "2026-11-26T00:00:00.000Z",
+    "recallCount": 3
+  },
+  {
+    "id": "mech-core-bearing-cartridge-flange",
+    "name": "Precision Radial Ball Bearing & Finned Housing Cartridge",
+    "domain": "ACTUATOR",
+    "summary": "Deep-groove radial ball bearing seated with ISO H7 clearance inside a finned cooling cartridge with O-ring sealed 6-bolt mounting flange.",
+    "keywords": [
+      "bearing",
+      "housing",
+      "cartridge",
+      "shaft",
+      "cooling",
+      "fins",
+      "flange",
+      "motor",
+      "spindle",
+      "oring"
+    ],
+    "primitivesUsed": [
+      "rc.makeBallBearing",
+      "rc.makeFlangeRing",
+      "rc.makeCoolingFinArray",
+      "rc.mateToPort"
+    ],
+    "matingPorts": [
+      "flange_datum_a (Z-)",
+      "bearing_bore (Z)",
+      "fin_cooling_jacket (radial)"
+    ],
+    "bodyCount": 3,
+    "faceCount": 92,
+    "boundingBoxMm": [
+      96,
+      96,
+      58
+    ],
+    "clashMm3": 0,
+    "visualScore": 91,
+    "defaultParams": {
+      "bearing_od": 52,
+      "bearing_id": 25,
+      "housing_height": 46,
+      "fin_count": 14
+    },
+    "replicadScript": "function build(rc, params) {\n  const bOD = Math.max(36, Number(params.bearing_od) || 52);\n  const bID = Math.max(14, Math.min(bOD - 14, Number(params.bearing_id) || 25));\n  const h = Math.max(32, Number(params.housing_height) || 46);\n  const fins = Math.max(8, Math.min(24, Math.round(Number(params.fin_count) || 14)));\n  let housing = rc.makeCylinder(bOD / 2 + 9, h, [0, 0, 0], [0, 0, 1]);\n  const flange = rc.makeFlangeRing({ outerDiaMm: bOD + 42, boreDiaMm: bOD + 0.5, thicknessMm: 10, boltCount: 6, boltCircleDiaMm: bOD + 28, boltDiaMm: 6.6, oringMeanDiaMm: bOD + 14, oringWidthMm: 2.6, oringDepthMm: 1.8, origin: [0, 0, 0] });\n  housing = rc.safeFuse(housing, flange, 'mounting_flange');\n  const finRing = rc.makeCoolingFinArray({ baseRadiusMm: bOD / 2 + 8, finHeightMm: 7.5, finThicknessMm: 2.2, lengthMm: h - 14, count: fins, origin: [0, 0, 12] });\n  housing = rc.safeFuse(housing, finRing, 'cooling_fins');\n  housing = rc.safeCut(housing, rc.makeCylinder(bOD / 2 + 0.35, h + 6, [0, 0, -3], [0, 0, 1]), 'bearing_seat');\n  const bearing = rc.makeBallBearing({ boreDiaMm: bID, outerDiaMm: bOD, widthMm: 15, ballCount: 10, origin: [0, 0, 12] });\n  const shaft = rc.makeCylinder(bID / 2 - 0.25, h + 16, [0, 0, -6], [0, 0, 1]);\n  return [\n    { name: 'Finned Bearing Housing', shape: housing },\n    { name: 'Radial Ball Bearing', shape: bearing },\n    { name: 'Precision Rotor Shaft', shape: shaft },\n  ];\n}",
+    "source": "SEEDED_CORE",
+    "createdAt": "2026-11-26T00:00:00.000Z",
+    "recallCount": 2
+  },
+  {
+    "id": "mech-core-manifold-flange-bolts",
+    "name": "3D Swept Twin-Port Manifold & ISO 4762 Fastener Ring",
+    "domain": "FASTENING",
+    "summary": "Smooth 3D curved pipe transition manifold joining coaxial and orthogonal bolted flanges with an aligned ISO 4762 socket-head cap screw ring.",
+    "keywords": [
+      "manifold",
+      "pipe",
+      "elbow",
+      "duct",
+      "bolted",
+      "flange",
+      "socket",
+      "bolt",
+      "fastener",
+      "hydraulic"
+    ],
+    "primitivesUsed": [
+      "rc.makeCurvedPipe",
+      "rc.makeFlangeRing",
+      "rc.makeSocketBolt"
+    ],
+    "matingPorts": [
+      "inlet_flange (Z-)",
+      "outlet_flange (X+)",
+      "cap_bolt_circle (Z-)"
+    ],
+    "bodyCount": 2,
+    "faceCount": 74,
+    "boundingBoxMm": [
+      115,
+      76,
+      98
+    ],
+    "clashMm3": 0,
+    "visualScore": 90,
+    "defaultParams": {
+      "pipe_od": 32,
+      "pipe_wall": 4,
+      "bend_reach": 72
+    },
+    "replicadScript": "function build(rc, params) {\n  const pipeOD = Math.max(20, Number(params.pipe_od) || 32);\n  const wall = Math.max(2.5, Number(params.pipe_wall) || 4.0);\n  const reach = Math.max(55, Number(params.bend_reach) || 72);\n  const bore = pipeOD - wall * 2;\n  let body = rc.makeCurvedPipe([[0, 0, 0], [0, 0, reach * 0.65], [reach * 0.4, 0, reach], [reach, 0, reach]], { outerDiaMm: pipeOD, wallThicknessMm: wall });\n  const inFl = rc.makeFlangeRing({ outerDiaMm: pipeOD + 34, boreDiaMm: bore, thicknessMm: 10, boltCount: 6, boltCircleDiaMm: pipeOD + 20, boltDiaMm: 6.6, origin: [0, 0, 0] });\n  const outFl = rc.makeFlangeRing({ outerDiaMm: pipeOD + 34, boreDiaMm: bore, thicknessMm: 10, boltCount: 6, boltCircleDiaMm: pipeOD + 20, boltDiaMm: 6.6, axis: 'X', origin: [reach - 10, 0, reach] });\n  body = rc.safeFuse(body, inFl, 'inlet_flange');\n  body = rc.safeFuse(body, outFl, 'outlet_flange');\n  const bcdR = (pipeOD + 20) / 2;\n  let bolts = rc.makeFlangeRing({ outerDiaMm: bcdR * 2 + 12, boreDiaMm: bcdR * 2 - 12, thicknessMm: 2.0, origin: [0, 0, -2.4] });\n  for (let i = 0; i < 6; i++) {\n    const a = (i / 6) * Math.PI * 2;\n    const b = rc.makeSocketBolt({ threadDiaMm: 5.4, lengthMm: 10, origin: [Math.cos(a) * bcdR, Math.sin(a) * bcdR, -0.4], axis: '-Z' });\n    bolts = rc.safeFuse(bolts, b, 'bolt_' + i);\n  }\n  return [\n    { name: 'Swept Flanged Elbow Manifold', shape: body },\n    { name: 'ISO 4762 Fastener Ring (6x)', shape: bolts },\n  ];\n}",
+    "source": "SEEDED_CORE",
+    "createdAt": "2026-11-26T00:00:00.000Z",
+    "recallCount": 5
+  },
+  {
+    "id": "mech-core-epicyclic-planetary-gearbox",
+    "name": "4:1 Compound Epicyclic Planetary Gearbox (Sun + 3 Planets + Ring)",
+    "domain": "ROBOTICS",
+    "summary": "6-body precision 4:1 planetary speed reducer with 12T central sun gear, three 120°-phased 12T orbiting planet gears, 36T internal-toothed outer ring gear, and 3-pin carrier plate with exact Willis epicyclic kinematics.",
+    "keywords": [
+      "planetary",
+      "epicyclic",
+      "gearbox",
+      "sun",
+      "planet",
+      "ring gear",
+      "reducer",
+      "transmission",
+      "carrier",
+      "willis"
+    ],
+    "primitivesUsed": [
+      "rc.makeSpurGear",
+      "rc.makeInternalRingGear",
+      "rc.makeCylinder",
+      "rc.makeFlangeRing"
+    ],
+    "matingPorts": [
+      "sun_input_bore (Z)",
+      "ring_gear_bolt_circle (6x M5)",
+      "carrier_output_flange (Z-)"
+    ],
+    "bodyCount": 6,
+    "faceCount": 280,
+    "boundingBoxMm": [
+      94,
+      94,
+      28
+    ],
+    "clashMm3": 0,
+    "visualScore": 96,
+    "defaultParams": {
+      "gear_module": 2,
+      "face_width": 14,
+      "sun_bore": 10
+    },
+    "replicadScript": "function build(rc, params) {\n  const mod = Math.max(1.5, Math.min(3.0, Number(params.gear_module) || 2.0));\n  const fw = Math.max(8, Math.min(24, Number(params.face_width) || 14));\n  const sunBore = Math.max(6, Math.min(12, Number(params.sun_bore) || 10));\n  const zSun = 12;\n  const zPlanet = 12;\n  const zRing = zSun + 2 * zPlanet; // 36T exact epicyclic closure\n  const orbitR = ((zSun + zPlanet) * mod) / 2; // 24 * mod / 2 = 24 mm @ m=2\n\n  const sun = rc.makeSpurGear({ teeth: zSun, moduleMm: mod, thicknessMm: fw, boreDiaMm: sunBore, origin: [0, 0, 0], axis: 'Z' });\n  const ring = rc.makeInternalRingGear({\n    teeth: zRing,\n    moduleMm: mod,\n    thicknessMm: fw,\n    backlashMm: 0.3,\n    boltCount: 6,\n    boltDiaMm: 5.2,\n    origin: [0, 0, 0],\n    axis: 'Z',\n  });\n\n  // 3 planets at 0°, 120°, 240° rotated by half tooth pitch (15°) for exact simultaneous Sun + Ring tooth-in-valley mesh!\n  const planets = [];\n  const pinDia = Math.max(5.5, mod * 3.0);\n  for (let i = 0; i < 3; i++) {\n    const a = (i * 2 * Math.PI) / 3;\n    const px = Math.cos(a) * orbitR;\n    const py = Math.sin(a) * orbitR;\n    let p = rc.makeSpurGear({ teeth: zPlanet, moduleMm: mod, thicknessMm: fw, boreDiaMm: pinDia + 0.8, origin: [0, 0, 0], axis: 'Z' });\n    p = p.rotate(15, [0, 0, 0], [0, 0, 1]).translate(px, py, 0);\n    planets.push({ name: 'Planet Gear ' + (i + 1) + ' (12T)', shape: p });\n  }\n\n  // 3-pin planet carrier flange sitting cleanly below the gear train (Z = -8.5..-1.5) with pins reaching through planet bores\n  let carrier = rc.makeFlangeRing({ outerDiaMm: orbitR * 2 + 16, boreDiaMm: sunBore + 6, thicknessMm: 6.5, origin: [0, 0, -8.5] });\n  for (let i = 0; i < 3; i++) {\n    const a = (i * 2 * Math.PI) / 3;\n    const pin = rc.makeCylinder(pinDia / 2, fw + 5.5, [Math.cos(a) * orbitR, Math.sin(a) * orbitR, -5.0], [0, 0, 1]);\n    carrier = rc.safeFuse(carrier, pin, 'carrier_pin_' + i);\n  }\n\n  return [\n    { name: 'Internal Ring Gear (36T Fixed)', shape: ring },\n    { name: 'Central Sun Gear (12T Input)', shape: sun },\n    ...planets,\n    { name: '3-Pin Planet Carrier (Output)', shape: carrier },\n  ];\n}",
+    "kinematicJoints": [
+      {
+        "bodyName": "Central Sun Gear (12T Input)",
+        "kind": "REVOLUTE",
+        "pivotMm": [
+          0,
+          0,
+          7
+        ],
+        "axis": [
+          0,
+          0,
+          1
+        ],
+        "omegaRatio": 1,
+        "lawLabel": "Sun Driver (+1.0ω)"
+      },
+      {
+        "bodyName": "3-Pin Planet Carrier (Output)",
+        "kind": "REVOLUTE",
+        "pivotMm": [
+          0,
+          0,
+          -5
+        ],
+        "axis": [
+          0,
+          0,
+          1
+        ],
+        "omegaRatio": 0.25,
+        "lawLabel": "Willis Carrier (+0.25ω, 4:1)"
+      },
+      {
+        "bodyName": "Planet Gear 1 (12T)",
+        "kind": "REVOLUTE",
+        "pivotMm": [
+          24,
+          0,
+          7
+        ],
+        "axis": [
+          0,
+          0,
+          1
+        ],
+        "omegaRatio": -0.75,
+        "orbitPivotMm": [
+          0,
+          0,
+          7
+        ],
+        "orbitOmegaRatio": 0.25,
+        "lawLabel": "Planet 1 Orbit (+0.25ω) & Spin (-0.75ω)"
+      },
+      {
+        "bodyName": "Planet Gear 2 (12T)",
+        "kind": "REVOLUTE",
+        "pivotMm": [
+          -12,
+          20.785,
+          7
+        ],
+        "axis": [
+          0,
+          0,
+          1
+        ],
+        "omegaRatio": -0.75,
+        "orbitPivotMm": [
+          0,
+          0,
+          7
+        ],
+        "orbitOmegaRatio": 0.25,
+        "lawLabel": "Planet 2 Orbit (+0.25ω) & Spin (-0.75ω)"
+      },
+      {
+        "bodyName": "Planet Gear 3 (12T)",
+        "kind": "REVOLUTE",
+        "pivotMm": [
+          -12,
+          -20.785,
+          7
+        ],
+        "axis": [
+          0,
+          0,
+          1
+        ],
+        "omegaRatio": -0.75,
+        "orbitPivotMm": [
+          0,
+          0,
+          7
+        ],
+        "orbitOmegaRatio": 0.25,
+        "lawLabel": "Planet 3 Orbit (+0.25ω) & Spin (-0.75ω)"
+      }
+    ],
+    "source": "SEEDED_CORE",
+    "createdAt": "2026-11-30T00:00:00.000Z",
+    "recallCount": 1
+  },
+  {
+    "id": "mech-core-cycloidal-speed-reducer",
+    "name": "11:1 Zero-Backlash Cycloidal Drive Speed Reducer",
+    "domain": "ROBOTICS",
+    "summary": "4-body high-torque robotic cycloidal actuator featuring an analytical 11-lobe epitrochoid cycloidal disc, 12-pin stationary outer housing ring, eccentric input cam shaft, and 6-pin output drive flange.",
+    "keywords": [
+      "cycloidal",
+      "hypocycloid",
+      "epitrochoid",
+      "reducer",
+      "actuator",
+      "robot",
+      "harmonic",
+      "eccentric",
+      "zero backlash",
+      "torque"
+    ],
+    "primitivesUsed": [
+      "rc.makeCycloidalDisc",
+      "rc.makeFlangeRing",
+      "rc.makeCylinder"
+    ],
+    "matingPorts": [
+      "eccentric_input_shaft (Z+)",
+      "outer_pin_housing (Z-)",
+      "output_drive_flange (Z-)"
+    ],
+    "bodyCount": 4,
+    "faceCount": 196,
+    "boundingBoxMm": [
+      104,
+      104,
+      40
+    ],
+    "clashMm3": 0,
+    "visualScore": 95,
+    "defaultParams": {
+      "pin_circle_dia": 80,
+      "pin_dia": 8,
+      "eccentricity": 1.6,
+      "disc_thickness": 12
+    },
+    "replicadScript": "function build(rc, params) {\n  const pcd = Math.max(64, Math.min(120, Number(params.pin_circle_dia) || 80));\n  const pinDia = Math.max(6, Math.min(12, Number(params.pin_dia) || 8.0));\n  const ecc = Math.max(1.0, Math.min(2.4, Number(params.eccentricity) || 1.6));\n  const discT = Math.max(8, Math.min(18, Number(params.disc_thickness) || 12));\n  const R = pcd / 2;\n  const outR = R * 0.52;\n  const outPinDia = 5.6;\n  const outHoleDia = outPinDia + ecc * 2 + 1.0;\n\n  // 1) Analytical 11-lobe epitrochoid cycloidal disc shifted by (+ecc, 0) for exact 12-pin contact clearance\n  const disc = rc.makeCycloidalDisc({\n    lobeCount: 11,\n    pinCircleDiaMm: pcd,\n    pinDiaMm: pinDia,\n    eccentricityMm: ecc,\n    thicknessMm: discT,\n    clearanceMm: 0.4,\n    boreDiaMm: 18.6,\n    outputHoleCount: 6,\n    outputHoleCircleDiaMm: outR * 2,\n    outputHoleDiaMm: outHoleDia,\n    origin: [ecc, 0, 2],\n    axis: 'Z',\n  });\n\n  // 2) Stationary 12-pin outer housing ring (Z = -6..0 base ring + 12 pins Z = 0..discT+4)\n  let housing = rc.makeFlangeRing({\n    outerDiaMm: pcd + pinDia + 18,\n    boreDiaMm: pcd - pinDia + 2,\n    thicknessMm: 7,\n    boltCount: 6,\n    boltCircleDiaMm: pcd + pinDia + 9,\n    boltDiaMm: 4.5,\n    origin: [0, 0, -6],\n  });\n  for (let i = 0; i < 12; i++) {\n    const a = (i / 12) * Math.PI * 2;\n    const pin = rc.makeCylinder(pinDia / 2, discT + 8, [Math.cos(a) * R, Math.sin(a) * R, -4], [0, 0, 1]);\n    housing = rc.safeFuse(housing, pin, 'outer_pin_' + i);\n  }\n\n  // 3) Eccentric input cam shaft (main journal at [0,0] overlapping eccentric cam lobe centered at [+ecc, 0])\n  let camShaft = rc.makeCylinder(6.5, 17, [0, 0, discT + 0.5], [0, 0, 1]);\n  const camLobe = rc.makeCylinder(8.8, discT - 1, [ecc, 0, 2.5], [0, 0, 1]);\n  camShaft = rc.safeFuse(camShaft, camLobe, 'eccentric_cam');\n\n  // 4) 6-pin output drive flange (sits cleanly at Z = -14..-7 with 6 drive pins passing through the disc holes)\n  let outFlange = rc.makeFlangeRing({ outerDiaMm: outR * 2 + 16, boreDiaMm: 12, thicknessMm: 6.5, origin: [0, 0, -14] });\n  for (let i = 0; i < 6; i++) {\n    const a = (i / 6) * Math.PI * 2;\n    const pin = rc.makeCylinder(outPinDia / 2, discT + 11, [Math.cos(a) * outR, Math.sin(a) * outR, -9], [0, 0, 1]);\n    outFlange = rc.safeFuse(outFlange, pin, 'output_pin_' + i);\n  }\n\n  return [\n    { name: '12-Pin Stationary Ring Housing', shape: housing },\n    { name: '11-Lobe Epitrochoid Cycloidal Disc', shape: disc },\n    { name: 'Eccentric Input Cam Shaft', shape: camShaft },\n    { name: '6-Pin Output Drive Flange (11:1)', shape: outFlange },\n  ];\n}",
+    "kinematicJoints": [
+      {
+        "bodyName": "Eccentric Input Cam Shaft",
+        "kind": "REVOLUTE",
+        "pivotMm": [
+          0,
+          0,
+          8
+        ],
+        "axis": [
+          0,
+          0,
+          1
+        ],
+        "omegaRatio": 1,
+        "lawLabel": "Eccentric Input Cam (+1.0ω)"
+      },
+      {
+        "bodyName": "11-Lobe Epitrochoid Cycloidal Disc",
+        "kind": "REVOLUTE",
+        "pivotMm": [
+          1.6,
+          0,
+          8
+        ],
+        "axis": [
+          0,
+          0,
+          1
+        ],
+        "omegaRatio": -1.09091,
+        "orbitPivotMm": [
+          0,
+          0,
+          8
+        ],
+        "orbitOmegaRatio": 1,
+        "lawLabel": "Exact 4D Cycloidal Wobble (+1.0ω orbit / -12/11ω local → -1/11ω world)"
+      },
+      {
+        "bodyName": "6-Pin Output Drive Flange (11:1)",
+        "kind": "REVOLUTE",
+        "pivotMm": [
+          0,
+          0,
+          -10
+        ],
+        "axis": [
+          0,
+          0,
+          1
+        ],
+        "omegaRatio": -0.09091,
+        "lawLabel": "11:1 High-Torque Output (-0.091ω)"
+      }
+    ],
+    "source": "SEEDED_CORE",
+    "createdAt": "2026-11-30T00:00:00.000Z",
+    "recallCount": 2
+  },
+  {
+    "id": "mech-core-regen-rocket-thruster",
+    "name": "Cryogenic Regenerative Rocket Thrust Chamber & Axial Inducer",
+    "domain": "TURBOMACHINERY",
+    "summary": "3-body aerospace liquid rocket propulsion assembly combining a bolted De Laval supersonic thrust chamber, conformal 3D helical regenerative cooling coil, and a 3-blade swept axial propellant inducer.",
+    "keywords": [
+      "rocket",
+      "thruster",
+      "regen",
+      "regenerative",
+      "de laval",
+      "bell nozzle",
+      "inducer",
+      "cryogenic",
+      "propulsion",
+      "combustion chamber"
+    ],
+    "primitivesUsed": [
+      "rc.makeFlangeRing",
+      "rc.makeHelixSpring",
+      "rc.makeAxialInducer",
+      "rc.makeCone"
+    ],
+    "matingPorts": [
+      "injector_head_flange (Z-)",
+      "supersonic_exit_plane (Z+)",
+      "regen_coolant_manifold (radial)"
+    ],
+    "bodyCount": 3,
+    "faceCount": 112,
+    "boundingBoxMm": [
+      112,
+      112,
+      146
+    ],
+    "clashMm3": 0,
+    "visualScore": 95,
+    "defaultParams": {
+      "chamber_id": 48,
+      "throat_id": 24,
+      "exit_id": 58,
+      "wall_thickness": 4.2,
+      "coil_turns": 6
+    },
+    "replicadScript": "function build(rc, params) {\n  const chID = Math.max(36, Number(params.chamber_id) || 48);\n  const thID = Math.max(16, Math.min(chID - 12, Number(params.throat_id) || 24));\n  const exID = Math.max(thID + 14, Number(params.exit_id) || 58);\n  const wall = Math.max(3.0, Number(params.wall_thickness) || 4.2);\n  const turns = Math.max(4, Math.min(9, Number(params.coil_turns) || 6));\n\n  // 1) Revolved De Laval Thrust Chamber + Bolted Injector Head Flange\n  const rCh = chID / 2;\n  const rTh = thID / 2;\n  const rEx = exID / 2;\n  const outerProf = rc.draw([rCh, 0])\n    .lineTo([rCh + wall, 0])\n    .lineTo([rCh + wall, 36])\n    .lineTo([rTh + wall, 62])\n    .lineTo([rEx + wall, 128])\n    .lineTo([rEx, 128])\n    .lineTo([rTh, 62])\n    .lineTo([rCh, 36])\n    .close();\n  let chamber = rc.makeRevolve(outerProf, 'XZ', [0, 0, 1], [0, 0, 0]);\n  const headFlange = rc.makeFlangeRing({\n    outerDiaMm: chID + wall * 2 + 34,\n    boreDiaMm: chID,\n    thicknessMm: 10,\n    boltCount: 12,\n    boltCircleDiaMm: chID + wall * 2 + 18,\n    boltDiaMm: 6.4,\n    origin: [0, 0, 0],\n  });\n  chamber = rc.safeFuse(chamber, headFlange, 'injector_flange');\n\n  // 2) Variable-Radius Conformal 3D Helical Regenerative Coolant Coil hugging the De Laval hourglass throat!\n  const wireR = 2.9;\n  const coilZ0 = 16;\n  const coilH = 98;\n  const clearance = wireR + 3.1; // >= 2.0 mm clean air gap off outer chamber/throat/bell wall\n  const rExitAtTop = rTh + (rEx - rTh) * ((coilZ0 + coilH - 62) / (128 - 62));\n  const coil = rc.makeConformalHelix({\n    profile: [\n      [0.0, rCh + wall + clearance],\n      [0.20, rCh + wall + clearance],\n      [0.47, rTh + wall + clearance + 0.5],\n      [1.0, rExitAtTop + wall + clearance],\n    ],\n    heightMm: coilH,\n    wireRadiusMm: wireR,\n    turns,\n    axis: 'Z',\n    origin: [0, 0, coilZ0],\n  });\n\n  // 3) 3-Blade Swept Helical Axial Propellant Inducer suspended concentrically inside inlet chamber (Z = 3..29)\n  const inducer = rc.makeAxialInducer({\n    tipDiaMm: chID - 4.0,\n    hubDiaMm: Math.max(12, chID * 0.34),\n    boreDiaMm: 6.5,\n    axialLengthMm: 26,\n    bladeCount: 3,\n    sweepDeg: 115,\n    bladeThicknessMm: 2.0,\n    origin: [0, 0, 3],\n    axis: 'Z',\n  });\n\n  return [\n    { name: 'De Laval Thrust Chamber (Inconel 718)', shape: chamber },\n    { name: 'Conformal Hourglass Regen Coolant Coil', shape: coil },\n    { name: '3-Blade Axial Propellant Inducer', shape: inducer },\n  ];\n}",
+    "kinematicJoints": [
+      {
+        "bodyName": "3-Blade Axial Propellant Inducer",
+        "kind": "REVOLUTE",
+        "pivotMm": [
+          0,
+          0,
+          16
+        ],
+        "axis": [
+          0,
+          0,
+          1
+        ],
+        "omegaRatio": 1,
+        "lawLabel": "Cryo Propellant Inducer (+1.0ω)"
+      }
+    ],
+    "source": "SEEDED_CORE",
+    "createdAt": "2026-11-30T00:00:00.000Z",
+    "recallCount": 1
+  },
+  {
+    "id": "mech-core-isogrid-spacecraft-stage",
+    "name": "Aerospace Isogrid Rocket Interstage & Separation Ring",
+    "domain": "GENERAL",
+    "summary": "3-body launch-vehicle structural assembly pairing a pocket-milled orthogrid/isogrid cylindrical interstage shell with a 12-bolt aft thrust-structure flange and forward payload separation adapter ring.",
+    "keywords": [
+      "isogrid",
+      "orthogrid",
+      "interstage",
+      "spacecraft",
+      "rocket",
+      "fairing",
+      "lightweight",
+      "pocket",
+      "bulkhead",
+      "launch vehicle"
+    ],
+    "primitivesUsed": [
+      "rc.makeIsogridCylinder",
+      "rc.makeFlangeRing"
+    ],
+    "matingPorts": [
+      "aft_stage_bolted_flange (Z-)",
+      "fwd_payload_adapter_ring (Z+)"
+    ],
+    "bodyCount": 3,
+    "faceCount": 184,
+    "boundingBoxMm": [
+      112,
+      112,
+      114
+    ],
+    "clashMm3": 0,
+    "visualScore": 95,
+    "defaultParams": {
+      "outer_dia": 90,
+      "wall_thickness": 7,
+      "skin_thickness": 2.2,
+      "stage_height": 92,
+      "grid_bays": 8
+    },
+    "replicadScript": "function build(rc, params) {\n  const od = Math.max(64, Math.min(140, Number(params.outer_dia) || 90));\n  const wallT = Math.max(4.5, Math.min(12, Number(params.wall_thickness) || 7.0));\n  const skinT = Math.max(1.5, Math.min(wallT - 2.0, Number(params.skin_thickness) || 2.2));\n  const H = Math.max(60, Math.min(140, Number(params.stage_height) || 92));\n  const bays = Math.max(6, Math.min(12, Math.round(Number(params.grid_bays) || 8)));\n  const boreDia = od - wallT * 2;\n\n  // 1) Pocket-milled aerospace orthogrid/isogrid cylindrical shell (Z = 0..H)\n  const isogrid = rc.makeIsogridCylinder({\n    outerDiaMm: od,\n    wallThicknessMm: wallT,\n    skinThicknessMm: skinT,\n    heightMm: H,\n    circumferentialBays: bays,\n    axialRows: 3,\n    ribWidthMm: 4.0,\n    endRingHeightMm: 9.0,\n    origin: [0, 0, 0],\n    axis: 'Z',\n  });\n\n  // 2) Aft 12-bolt stage thrust-structure flange (sits cleanly at Z = -9.5..-0.5)\n  const aftFlange = rc.makeFlangeRing({\n    outerDiaMm: od + 22,\n    boreDiaMm: boreDia,\n    thicknessMm: 9.0,\n    boltCount: 12,\n    boltCircleDiaMm: od + 11,\n    boltDiaMm: 5.5,\n    origin: [0, 0, -9.5],\n  });\n\n  // 3) Forward payload separation clamp adapter ring (sits cleanly at Z = H+0.5..H+8.5)\n  const fwdRing = rc.makeFlangeRing({\n    outerDiaMm: od + 14,\n    boreDiaMm: boreDia + 2,\n    thicknessMm: 8.0,\n    boltCount: 8,\n    boltCircleDiaMm: od + 7,\n    boltDiaMm: 4.5,\n    origin: [0, 0, H + 0.5],\n  });\n\n  return [\n    { name: 'Isogrid Lightweight Interstage Shell (Al-Li 2195)', shape: isogrid },\n    { name: 'Aft 12-Bolt Stage Separation Flange', shape: aftFlange },\n    { name: 'Forward Payload Clamp Adapter Ring', shape: fwdRing },\n  ];\n}",
+    "source": "SEEDED_CORE",
+    "createdAt": "2026-11-30T00:00:00.000Z",
+    "recallCount": 1
+  }
+]

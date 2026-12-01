@@ -2,6 +2,9 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowRight,
   CheckCircle2,
+  Crosshair,
+  Download,
+  FileUp,
   RefreshCw,
   Ruler,
   Wrench,
@@ -9,9 +12,35 @@ import {
   AlertTriangle,
 } from 'lucide-react';
 import { getFeatureMap } from '../engine/constraintSolver';
+import {
+  computeInkDensityGrid,
+  detectDrawingViewRegions,
+  type DetectedViewRegion,
+} from '../engine/drawingViewCropper';
+import {
+  autoAlignHlrToInk,
+  buildInkDistanceField,
+  type HlrEdge2D,
+} from '../engine/hlrAutoAlign';
+import {
+  computeManufacturingCostReport,
+  generateCncRoughingGcode,
+} from '../engine/manufacturingEngine';
 import type { EnhancedMetrologyReport } from '../engine/metrology';
-import type { OcctClientState } from '../engine/occtTypes';
+import type { OcctHlrProjectionPack } from '../engine/hlrVisualDiff';
+import type {
+  OcctBrepAudit,
+  OcctClientState,
+  OcctTessellatedMesh,
+} from '../engine/occtTypes';
+import { apiFetchJson } from '../engine/safeFetch';
 import { computeDfmAudit, type BuildAxis } from '../engine/structuralDfm';
+import {
+  AEROSPACE_ALLOY_CTE_CATALOG,
+  computeAssemblyToleranceStackup,
+  computeThermalAssemblyStackup,
+  type Iso286FitClass,
+} from '../engine/toleranceStackup';
 import type {
   ExtractedBlueprintSpec,
   MetrologyViewMode,
@@ -30,6 +59,14 @@ interface MetrologyStageProps {
   onChangeIouThreshold: (t: number) => void;
   onChangeBuildAxis: (axis: BuildAxis) => void;
   onApplyAutoPatch: () => void;
+  onApplyVisualCorrection?: (
+    nextSpec: ExtractedBlueprintSpec,
+    prebuiltOcct?: {
+      audit: OcctBrepAudit;
+      solidMesh: OcctTessellatedMesh;
+      fluidMesh: OcctTessellatedMesh;
+    } | null,
+  ) => void;
   onProceedToFluid: () => void;
 }
 
@@ -45,34 +82,288 @@ export function MetrologyStage({
   onChangeIouThreshold,
   onChangeBuildAxis,
   onApplyAutoPatch,
+  onApplyVisualCorrection,
   onProceedToFluid,
 }: MetrologyStageProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [overlayOpacity, setOverlayOpacity] = useState(85);
   const [showDiscrepancyMap, setShowDiscrepancyMap] = useState(true);
-  const [rightTab, setRightTab] = useState<'CMM' | 'DFM'>('CMM');
+  const [rightTab, setRightTab] = useState<'CMM' | 'DFM' | 'STACKUP'>('CMM');
+  const [batchQty, setBatchQty] = useState<number>(10);
+  const [stackupOverrides, setStackupOverrides] = useState<Partial<Record<string, number>>>({});
+  const [housingAlloyId, setHousingAlloyId] = useState<string>('AL_7075');
+  const [rotorAlloyId, setRotorAlloyId] = useState<string>('TI_6AL_4V');
+  const [isoFitClass, setIsoFitClass] = useState<Iso286FitClass>('H7/g6');
+  const [minTempC, setMinTempC] = useState<number>(-40);
+  const [maxTempC, setMaxTempC] = useState<number>(180);
+  const [thermalClearanceOffsetMm, setThermalClearanceOffsetMm] = useState<number>(0);
+
+  const thermalStackup = useMemo(
+    () =>
+      computeThermalAssemblyStackup(spec, occtState.audit, {
+        housingAlloyId,
+        rotorAlloyId,
+        fitClass: isoFitClass,
+        minTempC,
+        maxTempC,
+        clearanceOffsetMm: thermalClearanceOffsetMm,
+      }),
+    [spec, occtState.audit, housingAlloyId, rotorAlloyId, isoFitClass, minTempC, maxTempC, thermalClearanceOffsetMm],
+  );
 
   // Direct Uploaded-Sheet vs. Live OpenCASCADE 8.0 HLR Overlay controls
+  const sheetUploadRef = useRef<HTMLInputElement | null>(null);
+  const [localSheetUrl, setLocalSheetUrl] = useState<string | null>(null);
+  const activeSheetUrl = localSheetUrl ?? spec.uploadedImageUrl ?? null;
   const [sheetOverlayMode, setSheetOverlayMode] = useState<boolean>(Boolean(spec.uploadedImageUrl));
   const [sheetImg, setSheetImg] = useState<HTMLImageElement | null>(null);
+  const [detectedRegions, setDetectedRegions] = useState<DetectedViewRegion[]>(
+    spec.detectedViewRegions ?? [],
+  );
+  const [activeRegionId, setActiveRegionId] = useState<string>('FULL');
+  const [showCropBoxes, setShowCropBoxes] = useState<boolean>(true);
   const [hlrScale, setHlrScale] = useState<number>(1.0);
   const [hlrOffsetX, setHlrOffsetX] = useState<number>(0);
   const [hlrOffsetY, setHlrOffsetY] = useState<number>(0);
   const [sheetInkHitPct, setSheetInkHitPct] = useState<number | null>(null);
+  const [autoAlignResidualPx, setAutoAlignResidualPx] = useState<number | null>(null);
+  const [hlrLoopLoading, setHlrLoopLoading] = useState(false);
+  const [hlrLoopError, setHlrLoopError] = useState<string | null>(null);
+  const [hlrLoopResult, setHlrLoopResult] = useState<{
+    passesCompleted: number;
+    correctionsSummary: string;
+    deltaVolumeCm3: number;
+    hlrAfter: OcctHlrProjectionPack;
+  } | null>(null);
+
+  async function handleRunVisualHlrLoop() {
+    if (hlrLoopLoading) return;
+    setHlrLoopLoading(true);
+    setHlrLoopError(null);
+    try {
+      const data = await apiFetchJson<{
+        passesCompleted?: number;
+        correctionsSummary?: string;
+        deltaVolumeCm3?: number;
+        hlrAfter: OcctHlrProjectionPack;
+        spec?: ExtractedBlueprintSpec;
+        occtAudit?: OcctBrepAudit;
+        solidMesh?: OcctTessellatedMesh;
+        fluidMesh?: OcctTessellatedMesh;
+      }>(
+        '/api/visual-metrology-correct',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ spec, envelope }),
+        },
+        { fallbackError: 'Visual HLR loop failed.' },
+      );
+      setHlrLoopResult({
+        passesCompleted: data.passesCompleted ?? 1,
+        correctionsSummary: data.correctionsSummary ?? 'OCCT HLR projection verified.',
+        deltaVolumeCm3: data.deltaVolumeCm3 ?? 0,
+        hlrAfter: data.hlrAfter,
+      });
+      if ((data.passesCompleted ?? 0) >= 2 && data.spec && onApplyVisualCorrection) {
+        onApplyVisualCorrection(
+          data.spec,
+          data.occtAudit && data.solidMesh && data.fluidMesh
+            ? {
+                audit: data.occtAudit,
+                solidMesh: data.solidMesh,
+                fluidMesh: data.fluidMesh,
+              }
+            : null,
+        );
+      }
+    } catch (err) {
+      setHlrLoopError(err instanceof Error ? err.message : 'Visual HLR loop failed.');
+    } finally {
+      setHlrLoopLoading(false);
+    }
+  }
 
   useEffect(() => {
-    setSheetOverlayMode(Boolean(spec.uploadedImageUrl));
-    if (!spec.uploadedImageUrl) {
+    setLocalSheetUrl(null);
+    setActiveRegionId('FULL');
+    setAutoAlignResidualPx(null);
+  }, [spec.id]);
+
+  useEffect(() => {
+    setSheetOverlayMode(Boolean(activeSheetUrl));
+    if (!activeSheetUrl) {
       setSheetImg(null);
       setSheetInkHitPct(null);
+      setDetectedRegions(spec.detectedViewRegions ?? []);
       return;
     }
     const img = new Image();
     img.crossOrigin = 'anonymous';
-    img.onload = () => setSheetImg(img);
+    img.onload = () => {
+      setSheetImg(img);
+      if (spec.detectedViewRegions && spec.detectedViewRegions.length > 0 && !localSheetUrl) {
+        setDetectedRegions(spec.detectedViewRegions);
+      } else {
+        try {
+          const probeScale = Math.min(1, 640 / Math.max(img.naturalWidth, img.naturalHeight));
+          const pw = Math.max(64, Math.round(img.naturalWidth * probeScale));
+          const ph = Math.max(64, Math.round(img.naturalHeight * probeScale));
+          const pCanvas = document.createElement('canvas');
+          pCanvas.width = pw;
+          pCanvas.height = ph;
+          const pCtx = pCanvas.getContext('2d');
+          if (pCtx) {
+            pCtx.fillStyle = '#FFFFFF';
+            pCtx.fillRect(0, 0, pw, ph);
+            pCtx.drawImage(img, 0, 0, pw, ph);
+            const pData = pCtx.getImageData(0, 0, pw, ph);
+            const grid = computeInkDensityGrid(pData.data, pw, ph, 64, 48);
+            setDetectedRegions(detectDrawingViewRegions(grid, 4));
+          }
+        } catch {
+          setDetectedRegions([]);
+        }
+      }
+    };
     img.onerror = () => setSheetImg(null);
-    img.src = spec.uploadedImageUrl;
-  }, [spec.uploadedImageUrl]);
+    img.src = activeSheetUrl;
+  }, [activeSheetUrl, spec.detectedViewRegions, localSheetUrl]);
+
+  function handleLoadMetrologySheet(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      setLocalSheetUrl(String(reader.result));
+      setSheetOverlayMode(true);
+      setActiveRegionId('FULL');
+      setHlrScale(1.0);
+      setHlrOffsetX(0);
+      setHlrOffsetY(0);
+      setAutoAlignResidualPx(null);
+    };
+    reader.readAsDataURL(file);
+    e.target.value = '';
+  }
+
+  function handleAutoAlignHlr() {
+    if (!sheetImg || sheetImg.naturalWidth <= 0) return;
+    const occtEdges = occtState.solidMesh?.edgeLines ?? [];
+    if (occtEdges.length < 6) return;
+
+    const W = canvasRef.current?.width ?? 760;
+    const H = canvasRef.current?.height ?? 560;
+    const offscreen = document.createElement('canvas');
+    offscreen.width = W;
+    offscreen.height = H;
+    const oCtx = offscreen.getContext('2d', { willReadFrequently: true });
+    if (!oCtx) return;
+
+    const pad = 14;
+    const availW = W - pad * 2;
+    const availH = H - pad * 2;
+    const imgAspect = sheetImg.naturalWidth / sheetImg.naturalHeight;
+    let dw = availW;
+    let dh = dw / imgAspect;
+    if (dh > availH) {
+      dh = availH;
+      dw = dh * imgAspect;
+    }
+    const dx = (W - dw) / 2;
+    const dy = (H - dh) / 2;
+
+    oCtx.fillStyle = '#FFFFFF';
+    oCtx.fillRect(0, 0, W, H);
+    oCtx.drawImage(sheetImg, dx, dy, dw, dh);
+    const imgData = oCtx.getImageData(0, 0, W, H);
+
+    const activeRegion =
+      activeRegionId !== 'FULL'
+        ? detectedRegions.find((r) => r.id === activeRegionId) ?? null
+        : null;
+
+    const searchRectPx = activeRegion
+      ? {
+          x: dx + activeRegion.bboxNorm[0] * dw,
+          y: dy + activeRegion.bboxNorm[1] * dh,
+          w: activeRegion.bboxNorm[2] * dw,
+          h: activeRegion.bboxNorm[3] * dh,
+        }
+      : { x: dx, y: dy, w: dw, h: dh };
+
+    const field = buildInkDistanceField(imgData.data, W, H, 180, 135, 175, searchRectPx);
+
+    const projPt = (x: number, y: number, z: number): [number, number] => {
+      if (viewMode === 'FRONT') return [x, -y];
+      if (viewMode === 'TOP') return [z, x];
+      return [z, -y];
+    };
+
+    const edges2D: HlrEdge2D[] = [];
+    let minU = Infinity,
+      maxU = -Infinity,
+      minV = Infinity,
+      maxV = -Infinity;
+    for (let i = 0; i < occtEdges.length - 5; i += 6) {
+      const [u1, v1] = projPt(occtEdges[i], occtEdges[i + 1], occtEdges[i + 2]);
+      const [u2, v2] = projPt(occtEdges[i + 3], occtEdges[i + 4], occtEdges[i + 5]);
+      if (u1 < minU) minU = u1;
+      if (u1 > maxU) maxU = u1;
+      if (u2 < minU) minU = u2;
+      if (u2 > maxU) maxU = u2;
+      if (v1 < minV) minV = v1;
+      if (v1 > maxV) maxV = v1;
+      if (v2 < minV) minV = v2;
+      if (v2 > maxV) maxV = v2;
+      edges2D.push({ u1, v1, u2, v2 });
+    }
+
+    const spanU = Math.max(1, maxU - minU);
+    const spanV = Math.max(1, maxV - minV);
+    const midU = (minU + maxU) / 2;
+    const midV = (minV + maxV) / 2;
+
+    const isLatheSheet = spec.partFamily === 'precision_lathe_spool' && !localSheetUrl;
+    const baseScale = isLatheSheet
+      ? viewMode === 'FRONT'
+        ? (dw * 0.193) / spanU
+        : (dw * 0.363) / spanU
+      : Math.min((dw * 0.66) / spanU, (dh * 0.66) / spanV);
+    const baseCx = isLatheSheet
+      ? dx + dw * (viewMode === 'FRONT' ? 0.8515 : 0.3845)
+      : W * 0.48;
+    const baseCy = isLatheSheet ? dy + dh * 0.2745 : H * 0.5;
+
+    // Anchor search window tightly around the selected view region (or full sheet)
+    const targetRegionCx = searchRectPx.x + searchRectPx.w * 0.5;
+    const targetRegionCy = searchRectPx.y + searchRectPx.h * 0.5;
+    const nominalOx = targetRegionCx - baseCx;
+    const nominalOy = targetRegionCy - baseCy;
+    const idealScale = Math.min(
+      (searchRectPx.w * 0.78) / spanU,
+      (searchRectPx.h * 0.78) / spanV,
+    ) / Math.max(1e-4, baseScale);
+
+    const aligned = autoAlignHlrToInk(field, edges2D, midU, midV, baseScale, baseCx, baseCy, {
+      minScale: Math.max(0.45, idealScale * 0.72),
+      maxScale: Math.min(2.2, idealScale * 1.35),
+      preferredScale: idealScale,
+      offsetXRange: [
+        Math.max(-320, nominalOx - searchRectPx.w * 0.3),
+        Math.min(320, nominalOx + searchRectPx.w * 0.3),
+      ],
+      offsetYRange: [
+        Math.max(-240, nominalOy - searchRectPx.h * 0.3),
+        Math.min(240, nominalOy + searchRectPx.h * 0.3),
+      ],
+    });
+
+    setHlrScale(aligned.scale);
+    setHlrOffsetX(aligned.offsetX);
+    setHlrOffsetY(aligned.offsetY);
+    setAutoAlignResidualPx(aligned.meanDistancePx);
+  }
 
   // 2-Point Scan Scale Calibration tool state
   const [calibrateMode, setCalibrateMode] = useState(false);
@@ -81,9 +372,37 @@ export function MetrologyStage({
   const [knownRefMm, setKnownRefMm] = useState<number>(fNom.flange_od);
 
   const dfmReport = useMemo(
-    () => computeDfmAudit(spec, buildAxis, envelope),
-    [spec, buildAxis, envelope],
+    () => computeDfmAudit(spec, buildAxis, envelope, occtState.solidMesh),
+    [spec, buildAxis, envelope, occtState.solidMesh],
   );
+  const costReport = useMemo(
+    () =>
+      computeManufacturingCostReport(
+        spec,
+        occtState.audit,
+        report.topology.volumeCm3,
+        batchQty,
+        envelope,
+      ),
+    [spec, occtState.audit, report.topology.volumeCm3, batchQty, envelope],
+  );
+  const stackupReport = useMemo(
+    () => computeAssemblyToleranceStackup(spec, envelope, stackupOverrides),
+    [spec, envelope, stackupOverrides],
+  );
+
+  function handleDownloadCncGcode() {
+    const ncText = generateCncRoughingGcode(spec, occtState.audit, envelope);
+    const blob = new Blob([ncText], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${spec.partNumber}_${envelope}_roughing.nc`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  }
 
   const calPixelDist =
     calPoints.length === 2
@@ -106,7 +425,7 @@ export function MetrologyStage({
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
-    const ctx = canvas.getContext('2d');
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
     if (!ctx) return;
 
     const W = canvas.width;
@@ -295,6 +614,35 @@ export function MetrologyStage({
           imgData = ctx.getImageData(0, 0, W, H);
         } catch {
           imgData = null;
+        }
+
+        // Draw subtle dashed detected view crop outlines when enabled
+        if (showCropBoxes && detectedRegions.length > 0) {
+          ctx.save();
+          detectedRegions.forEach((reg, idx) => {
+            const isSelected = activeRegionId === reg.id;
+            const rx = dx + reg.bboxNorm[0] * dw;
+            const ry = dy + reg.bboxNorm[1] * dh;
+            const rw = reg.bboxNorm[2] * dw;
+            const rh = reg.bboxNorm[3] * dh;
+            ctx.strokeStyle = isSelected ? '#10B981' : 'rgba(56, 189, 248, 0.38)';
+            ctx.lineWidth = isSelected ? 1.8 : 1;
+            ctx.setLineDash(isSelected ? [6, 3] : [4, 4]);
+            ctx.strokeRect(rx, ry, rw, rh);
+            ctx.setLineDash([]);
+            const tag = isSelected
+              ? `V${idx + 1} · ${reg.label.replace(/^Crop \d+:\s*/, '')}`
+              : `V${idx + 1}`;
+            ctx.font = '9.5px "JetBrains Mono", monospace';
+            const lw = ctx.measureText(tag).width + 10;
+            const tx = Math.max(rx + 2, rx + rw - lw - 2);
+            const ty = Math.max(ry + 2, ry + rh - 17);
+            ctx.fillStyle = isSelected ? 'rgba(6, 78, 59, 0.90)' : 'rgba(11, 18, 32, 0.72)';
+            ctx.fillRect(tx, ty, lw, 15);
+            ctx.fillStyle = isSelected ? '#6EE7B7' : '#7DD3FC';
+            ctx.fillText(tag, tx + 5, ty + 10.5);
+          });
+          ctx.restore();
         }
       }
 
@@ -543,6 +891,9 @@ export function MetrologyStage({
     hlrScale,
     hlrOffsetX,
     hlrOffsetY,
+    detectedRegions,
+    activeRegionId,
+    showCropBoxes,
   ]);
 
   // Multi-iteration closed-loop optimizer convergence polyline coordinates
@@ -650,83 +1001,170 @@ export function MetrologyStage({
             />
           </label>
 
-          {spec.uploadedImageUrl && (
-            <div className="pt-2 mt-1 border-t border-[#1E2636] space-y-2">
-              <label className="flex items-center justify-between text-xs text-cyan-300 cursor-pointer">
-                <span>Uploaded Sheet vs. OCCT HLR</span>
-                <input
-                  type="checkbox"
-                  checked={sheetOverlayMode}
-                  onChange={(e) => setSheetOverlayMode(e.target.checked)}
-                  className="accent-cyan-500 w-4 h-4 rounded"
-                />
-              </label>
-
-              {sheetOverlayMode && (
-                <div className="space-y-1.5 text-[11px]">
-                  {sheetInkHitPct !== null && (
-                    <div
-                      data-testid="sheet-hlr-overlap"
-                      className="flex items-center justify-between px-2 py-1 rounded bg-[#0A0D14] border border-cyan-500/30 font-mono tabular-nums"
-                    >
-                      <span className="text-[#94A3B8]">OCCT-to-Ink Alignment</span>
-                      <span className="text-emerald-400 font-semibold">
-                        {sheetInkHitPct.toFixed(1)}%
-                      </span>
-                    </div>
-                  )}
-                  <div className="flex items-center justify-between">
-                    <label htmlFor="hlr-scale" className="text-[#8E9BB0]">HLR Scale</label>
-                    <span className="font-mono tabular-nums text-[#E8EDF5]">{(hlrScale * 100).toFixed(0)}%</span>
-                  </div>
-                  <input
-                    id="hlr-scale"
-                    type="range"
-                    min={0.6}
-                    max={1.6}
-                    step={0.02}
-                    value={hlrScale}
-                    onChange={(e) => setHlrScale(Number(e.target.value))}
-                    className="w-full accent-cyan-500"
-                  />
-                  <div className="grid grid-cols-2 gap-2">
-                    <div>
-                      <div className="flex justify-between text-[10px] text-[#8E9BB0]">
-                        <span>Shift X</span>
-                        <span className="font-mono">{hlrOffsetX}px</span>
-                      </div>
-                      <input
-                        aria-label="Shift HLR X"
-                        type="range"
-                        min={-160}
-                        max={160}
-                        step={2}
-                        value={hlrOffsetX}
-                        onChange={(e) => setHlrOffsetX(Number(e.target.value))}
-                        className="w-full accent-cyan-500"
-                      />
-                    </div>
-                    <div>
-                      <div className="flex justify-between text-[10px] text-[#8E9BB0]">
-                        <span>Shift Y</span>
-                        <span className="font-mono">{hlrOffsetY}px</span>
-                      </div>
-                      <input
-                        aria-label="Shift HLR Y"
-                        type="range"
-                        min={-160}
-                        max={160}
-                        step={2}
-                        value={hlrOffsetY}
-                        onChange={(e) => setHlrOffsetY(Number(e.target.value))}
-                        className="w-full accent-cyan-500"
-                      />
-                    </div>
-                  </div>
+          <div className="pt-2 mt-1 border-t border-[#1E2636] space-y-2">
+            <input
+              ref={sheetUploadRef}
+              type="file"
+              accept="image/*"
+              data-testid="metrology-upload-sheet-input"
+              onChange={handleLoadMetrologySheet}
+              className="hidden"
+            />
+            {!activeSheetUrl ? (
+              <button
+                type="button"
+                data-testid="btn-load-metrology-sheet"
+                onClick={() => sheetUploadRef.current?.click()}
+                className="w-full py-1.5 px-2.5 rounded bg-[#0A0D14] hover:bg-[#141D2F] border border-[#243047] text-[11px] font-medium text-cyan-300 inline-flex items-center justify-center gap-1.5 transition-colors"
+              >
+                <FileUp className="w-3.5 h-3.5 shrink-0" />
+                <span>Overlay 2D Drawing Sheet (HLR)</span>
+              </button>
+            ) : (
+              <>
+                <div className="flex items-center justify-between gap-2">
+                  <label className="flex items-center gap-2 text-xs text-cyan-300 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={sheetOverlayMode}
+                      onChange={(e) => setSheetOverlayMode(e.target.checked)}
+                      className="accent-cyan-500 w-3.5 h-3.5 rounded"
+                    />
+                    <span>Sheet vs. OCCT HLR</span>
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => sheetUploadRef.current?.click()}
+                    className="text-[10px] font-mono text-[#8E9BB0] hover:text-cyan-300"
+                  >
+                    Change Sheet
+                  </button>
                 </div>
-              )}
-            </div>
-          )}
+
+                {sheetOverlayMode && (
+                  <div className="space-y-2 text-[11px]">
+                    {detectedRegions.length > 0 && (
+                      <div className="space-y-1">
+                        <div className="flex items-center justify-between text-[10px] text-[#8E9BB0]">
+                          <span>Target View Crop ({detectedRegions.length} detected)</span>
+                          <label className="inline-flex items-center gap-1 cursor-pointer text-[9.5px]">
+                            <input
+                              type="checkbox"
+                              checked={showCropBoxes}
+                              onChange={(e) => setShowCropBoxes(e.target.checked)}
+                              className="accent-cyan-500 w-3 h-3"
+                            />
+                            <span>Boxes</span>
+                          </label>
+                        </div>
+                        <div className="flex flex-wrap gap-1">
+                          <button
+                            type="button"
+                            onClick={() => setActiveRegionId('FULL')}
+                            className={`px-1.5 py-0.5 rounded text-[9.5px] font-mono border transition-colors ${
+                              activeRegionId === 'FULL'
+                                ? 'bg-cyan-500/20 border-cyan-500/50 text-cyan-200'
+                                : 'bg-[#0A0D14] border-[#1E2636] text-[#8E9BB0] hover:text-[#E8EDF5]'
+                            }`}
+                          >
+                            Full Sheet
+                          </button>
+                          {detectedRegions.map((reg, idx) => (
+                            <button
+                              key={reg.id}
+                              type="button"
+                              data-testid={`metrology-crop-chip-${idx + 1}`}
+                              onClick={() => setActiveRegionId(reg.id)}
+                              className={`px-1.5 py-0.5 rounded text-[9.5px] font-mono border transition-colors ${
+                                activeRegionId === reg.id
+                                  ? 'bg-emerald-500/20 border-emerald-500/50 text-emerald-200'
+                                  : 'bg-[#0A0D14] border-[#1E2636] text-[#8E9BB0] hover:text-[#E8EDF5]'
+                              }`}
+                            >
+                              View {idx + 1}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    <button
+                      type="button"
+                      data-testid="btn-auto-align-hlr"
+                      disabled={!sheetImg || (occtState.solidMesh?.edgeLines.length ?? 0) < 6}
+                      onClick={handleAutoAlignHlr}
+                      className="w-full py-1.5 px-2.5 rounded bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-400/50 text-cyan-200 text-[11px] font-semibold inline-flex items-center justify-center gap-1.5 transition-colors disabled:opacity-45"
+                    >
+                      <Crosshair className="w-3.5 h-3.5 shrink-0" />
+                      <span>Auto-Align HLR to Blueprint Ink</span>
+                    </button>
+
+                    {sheetInkHitPct !== null && (
+                      <div
+                        data-testid="sheet-hlr-overlap"
+                        className="flex items-center justify-between px-2 py-1 rounded bg-[#0A0D14] border border-cyan-500/30 font-mono tabular-nums"
+                      >
+                        <span className="text-[#94A3B8]">OCCT-to-Ink Alignment</span>
+                        <span className="text-emerald-400 font-semibold">
+                          {sheetInkHitPct.toFixed(1)}%
+                          {autoAlignResidualPx !== null ? ` · ${autoAlignResidualPx}px` : ''}
+                        </span>
+                      </div>
+                    )}
+
+                    <div className="flex items-center justify-between">
+                      <label htmlFor="hlr-scale" className="text-[#8E9BB0]">HLR Scale</label>
+                      <span className="font-mono tabular-nums text-[#E8EDF5]">{(hlrScale * 100).toFixed(0)}%</span>
+                    </div>
+                    <input
+                      id="hlr-scale"
+                      type="range"
+                      min={0.25}
+                      max={2.0}
+                      step={0.02}
+                      value={hlrScale}
+                      onChange={(e) => setHlrScale(Number(e.target.value))}
+                      className="w-full accent-cyan-500"
+                    />
+                    <div className="grid grid-cols-2 gap-2">
+                      <div>
+                        <div className="flex justify-between text-[10px] text-[#8E9BB0]">
+                          <span>Shift X</span>
+                          <span className="font-mono">{hlrOffsetX}px</span>
+                        </div>
+                        <input
+                          aria-label="Shift HLR X"
+                          type="range"
+                          min={-300}
+                          max={300}
+                          step={2}
+                          value={hlrOffsetX}
+                          onChange={(e) => setHlrOffsetX(Number(e.target.value))}
+                          className="w-full accent-cyan-500"
+                        />
+                      </div>
+                      <div>
+                        <div className="flex justify-between text-[10px] text-[#8E9BB0]">
+                          <span>Shift Y</span>
+                          <span className="font-mono">{hlrOffsetY}px</span>
+                        </div>
+                        <input
+                          aria-label="Shift HLR Y"
+                          type="range"
+                          min={-240}
+                          max={240}
+                          step={2}
+                          value={hlrOffsetY}
+                          onChange={(e) => setHlrOffsetY(Number(e.target.value))}
+                          className="w-full accent-cyan-500"
+                        />
+                      </div>
+                    </div>
+                  </div>
+                )}
+              </>
+            )}
+          </div>
         </section>
 
         {/* Track C #2: Closed-Loop Coordinate-Descent Optimizer & Convergence Chart */}
@@ -783,6 +1221,67 @@ export function MetrologyStage({
                 Iter {optTrace.iterations.length - 1} ({optTrace.finalOffsetDeg.toFixed(1)}°)
               </text>
             </svg>
+          </div>
+
+          {/* Closed-Loop Render -> Compare -> Correct OCCT HLR Vision Loop */}
+          <div
+            data-testid="visual-hlr-loop-card"
+            className="p-2.5 rounded bg-[#0C101A] border border-cyan-500/30 space-y-2"
+          >
+            <div className="flex items-center justify-between text-[10.5px]">
+              <span className="font-semibold text-[#E8EDF5]">
+                Render → Compare → Correct
+              </span>
+              <span className="font-mono text-[9.5px] text-cyan-400">OCCT HLR</span>
+            </div>
+            <p className="text-[10px] text-[#8E9BB0] leading-snug">
+              Projects live OpenCASCADE Front &amp; Section HLR wireframes and runs Gemini Vision geometric diff correction on uploaded drawings.
+            </p>
+            <button
+              type="button"
+              data-testid="btn-visual-hlr-loop"
+              disabled={hlrLoopLoading}
+              onClick={handleRunVisualHlrLoop}
+              className="w-full py-1.5 px-2.5 rounded bg-[#142238] hover:bg-[#1C3050] border border-cyan-500/45 text-cyan-200 text-[11px] font-medium inline-flex items-center justify-center gap-1.5 transition-colors disabled:opacity-60"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 text-cyan-400 ${hlrLoopLoading ? 'animate-spin' : ''}`} />
+              <span>
+                {hlrLoopLoading
+                  ? 'Running HLR Render → Diff Pass...'
+                  : 'Run Visual HLR Diff Pass'}
+              </span>
+            </button>
+            {hlrLoopError && (
+              <p className="text-[10px] font-mono text-rose-400">{hlrLoopError}</p>
+            )}
+            {hlrLoopResult && (
+              <div className="space-y-1.5 pt-1 border-t border-[#1E2636]" data-testid="visual-hlr-loop-result">
+                <div className="flex items-center justify-between text-[10px] font-mono">
+                  <span className="text-emerald-400">
+                    Pass {hlrLoopResult.passesCompleted} Complete
+                  </span>
+                  <span className="text-cyan-300">
+                    ΔVol {hlrLoopResult.deltaVolumeCm3 >= 0 ? '+' : ''}
+                    {hlrLoopResult.deltaVolumeCm3} cm³
+                  </span>
+                </div>
+                <p className="text-[10px] text-[#CBD5E1] leading-snug">
+                  {hlrLoopResult.correctionsSummary}
+                </p>
+                <div className="grid grid-cols-2 gap-1.5">
+                  <img
+                    alt="OCCT HLR Front Projection"
+                    src={`data:image/svg+xml;utf8,${encodeURIComponent(hlrLoopResult.hlrAfter.frontSvg)}`}
+                    className="w-full rounded border border-[#1E2636]"
+                  />
+                  <img
+                    alt="OCCT HLR Side Projection"
+                    src={`data:image/svg+xml;utf8,${encodeURIComponent(hlrLoopResult.hlrAfter.sideSvg)}`}
+                    className="w-full rounded border border-[#1E2636]"
+                  />
+                </div>
+              </div>
+            )}
           </div>
 
           {report.autoPatch ? (
@@ -853,7 +1352,18 @@ export function MetrologyStage({
         <div className="h-10 shrink-0 px-4 border-b border-[#1E2636] bg-[#0D111A] flex items-center justify-between gap-2 text-xs text-[#8E9BB0]">
           <div className="flex items-center gap-3 font-mono text-[11px] min-w-0 truncate">
             <span className="text-[#E8EDF5]">Diff: {viewMode.replace(/_/g, ' ')}</span>
-            <span className="text-emerald-400">■ Matched</span>
+            <span
+              data-testid="metrology-source-badge"
+              className={
+                report.rasterDiff.sourceMode === 'OCCT_MESH_PROJECTION'
+                  ? 'text-emerald-400'
+                  : 'text-amber-300'
+              }
+            >
+              {report.rasterDiff.sourceMode === 'OCCT_MESH_PROJECTION'
+                ? 'OCCT 3D Mesh Projection'
+                : 'Parametric Silhouette'}
+            </span>
             <span className="text-rose-400">■ Excess ({report.rasterDiff.excessCount} px)</span>
             <span className="text-cyan-400">■ Ref ({report.rasterDiff.missingCount} px)</span>
           </div>
@@ -940,14 +1450,15 @@ export function MetrologyStage({
             type="button"
             role="tab"
             aria-selected={rightTab === 'CMM'}
+            data-testid="tab-cmm-raster"
             onClick={() => setRightTab('CMM')}
-            className={`px-2.5 py-1.5 rounded text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
+            className={`px-2 py-1.5 rounded text-[11px] font-medium whitespace-nowrap shrink-0 transition-colors ${
               rightTab === 'CMM'
                 ? 'bg-[#1A2233] text-cyan-300'
                 : 'text-[#8E9BB0] hover:text-[#E8EDF5]'
             }`}
           >
-            CMM &amp; Raster
+            CMM
           </button>
           <button
             type="button"
@@ -955,13 +1466,27 @@ export function MetrologyStage({
             aria-selected={rightTab === 'DFM'}
             data-testid="tab-dfm-lpbf"
             onClick={() => setRightTab('DFM')}
-            className={`px-2.5 py-1.5 rounded text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
+            className={`px-2 py-1.5 rounded text-[11px] font-medium whitespace-nowrap shrink-0 transition-colors ${
               rightTab === 'DFM'
                 ? 'bg-[#1A2233] text-cyan-300'
                 : 'text-[#8E9BB0] hover:text-[#E8EDF5]'
             }`}
           >
-            DFM / LPBF Audit
+            DFM &amp; Cost
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={rightTab === 'STACKUP'}
+            data-testid="tab-tolerance-stackup"
+            onClick={() => setRightTab('STACKUP')}
+            className={`px-2 py-1.5 rounded text-[11px] font-medium whitespace-nowrap shrink-0 transition-colors ${
+              rightTab === 'STACKUP'
+                ? 'bg-[#1A2233] text-emerald-300'
+                : 'text-[#8E9BB0] hover:text-[#E8EDF5]'
+            }`}
+          >
+            Stack-Up
           </button>
         </div>
 
@@ -1252,6 +1777,363 @@ export function MetrologyStage({
                     </div>
                   ))}
                 </div>
+              </div>
+              {/* Multi-Process DFM Should-Cost Router & Fanuc CNC G-Code */}
+              <div className="pt-3 border-t border-[#1E2636] space-y-2.5" data-testid="should-cost-panel">
+                <div className="flex items-center justify-between">
+                  <h3 className="text-xs font-semibold text-[#CBD5E1]">
+                    Should-Cost &amp; Process Router
+                  </h3>
+                  <span className="text-[10px] font-mono text-cyan-300">
+                    BTF {costReport.buyToFlyRatio}:1 ({costReport.materialRemovalPct}% cut)
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-5 gap-1 p-1 rounded bg-[#0A0D14] border border-[#1E2636]">
+                  {[1, 10, 50, 250, 1000].map((q) => (
+                    <button
+                      key={q}
+                      type="button"
+                      onClick={() => setBatchQty(q)}
+                      className={`py-1 text-[10px] font-mono rounded transition-colors ${
+                        batchQty === q
+                          ? 'bg-cyan-500/20 text-cyan-300 border border-cyan-500/40'
+                          : 'text-[#8E9BB0] hover:text-[#E8EDF5]'
+                      }`}
+                    >
+                      ×{q}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="space-y-1.5">
+                  {costReport.quotes.map((q) => {
+                    const isRec = q.processId === costReport.recommendedProcess;
+                    return (
+                      <div
+                        key={q.processId}
+                        className={`p-2.5 rounded border text-[11px] space-y-1 ${
+                          isRec
+                            ? 'bg-emerald-500/10 border-emerald-500/40'
+                            : 'bg-[#0C101A] border-[#1E2636]'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-medium text-[#E8EDF5] truncate">
+                            {q.processName}
+                          </span>
+                          <span className="font-mono font-semibold text-cyan-300 tabular-nums shrink-0">
+                            ${q.unitCostUsd.toFixed(0)}/ea
+                          </span>
+                        </div>
+                        <div className="flex items-center justify-between text-[10px] font-mono text-[#8E9BB0] tabular-nums">
+                          <span>
+                            {isRec ? '★ RECOMMENDED' : q.feasibility} · {q.leadTimeDays}d lead
+                          </span>
+                          <span>{q.cycleTimeHours} hr/part</span>
+                        </div>
+                        <p className="text-[10px] text-[#94A3B8] leading-snug">
+                          {q.feasibilityNote}
+                        </p>
+                      </div>
+                    );
+                  })}
+                </div>
+
+                <button
+                  type="button"
+                  data-testid="btn-download-cam-gcode"
+                  onClick={handleDownloadCncGcode}
+                  className="w-full py-2 px-3 rounded bg-[#141E30] hover:bg-[#1C2A42] border border-cyan-500/40 text-cyan-200 text-xs font-medium inline-flex items-center justify-center gap-1.5 transition-colors"
+                >
+                  <Download className="w-3.5 h-3.5 text-cyan-400" />
+                  <span>Download Fanuc CNC Roughing G-Code (.nc)</span>
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* ISO 286 / VDI 2230 Assembly Tolerance Stack-Up & Bolted Joint Analyzer */}
+          {rightTab === 'STACKUP' && (
+            <div className="p-4 space-y-3.5" data-testid="tolerance-stackup-panel">
+              <div className="flex items-center justify-between">
+                <h2 className="text-xs font-semibold text-[#CBD5E1]">
+                  ISO 286 / VDI 2230 Stack-Up
+                </h2>
+                <span className="text-[10px] font-mono text-emerald-400">
+                  5,000 MC Trials
+                </span>
+              </div>
+
+              {/* Loop 1: C-Seal Gasket Squeeze */}
+              <div className="p-2.5 rounded bg-[#0C101A] border border-[#1E2636] space-y-1.5 text-[11px]">
+                <div className="flex items-center justify-between">
+                  <span className="font-medium text-[#E8EDF5]">
+                    {stackupReport.gasketCompression.name}
+                  </span>
+                  <span
+                    className={`font-mono font-semibold ${
+                      stackupReport.gasketCompression.status === 'PASS'
+                        ? 'text-emerald-400'
+                        : stackupReport.gasketCompression.status === 'WARN'
+                          ? 'text-amber-400'
+                          : 'text-rose-400'
+                    }`}
+                  >
+                    Cpk {stackupReport.gasketCompression.cpk.toFixed(2)}
+                  </span>
+                </div>
+                <div className="grid grid-cols-2 gap-y-0.5 font-mono text-[10px] text-[#94A3B8] tabular-nums">
+                  <span>Nominal Squeeze</span>
+                  <span className="text-right text-[#E8EDF5]">
+                    {stackupReport.gasketCompression.nominal}% (Spec 12–28%)
+                  </span>
+                  <span>Worst-Case Range</span>
+                  <span className="text-right text-amber-300">
+                    {stackupReport.gasketCompression.worstCaseMin}% – {stackupReport.gasketCompression.worstCaseMax}%
+                  </span>
+                  <span>RSS 3σ Range</span>
+                  <span className="text-right text-cyan-300">
+                    {stackupReport.gasketCompression.rssMin}% – {stackupReport.gasketCompression.rssMax}%
+                  </span>
+                </div>
+              </div>
+
+              {/* Loop 2 & 3: Bolt Positional MMC & VDI 2230 Clamp Preload */}
+              <div className="p-2.5 rounded bg-[#0C101A] border border-[#1E2636] space-y-1.5 text-[11px]">
+                <div className="flex items-center justify-between">
+                  <span className="font-medium text-[#E8EDF5]">
+                    VDI 2230 Bolted Flange Joint
+                  </span>
+                  <span
+                    className={`font-mono font-semibold ${
+                      stackupReport.vdi2230Joint.status === 'PASS'
+                        ? 'text-emerald-400'
+                        : 'text-amber-400'
+                    }`}
+                  >
+                    SF {stackupReport.vdi2230Joint.jointSeparationSafetyFactor}×
+                  </span>
+                </div>
+                <div className="grid grid-cols-2 gap-y-0.5 font-mono text-[10px] text-[#94A3B8] tabular-nums">
+                  <span>Fasteners</span>
+                  <span className="text-right text-[#E8EDF5]">
+                    {stackupReport.vdi2230Joint.boltCount}× {stackupReport.vdi2230Joint.boltSize}
+                  </span>
+                  <span>Hydrostatic Blowout</span>
+                  <span className="text-right text-rose-300">
+                    {stackupReport.vdi2230Joint.hydrostaticBlowoutForceKN} kN ({stackupReport.vdi2230Joint.designPressureBar} bar)
+                  </span>
+                  <span>Total Bolt Preload</span>
+                  <span className="text-right text-emerald-300">
+                    {stackupReport.vdi2230Joint.totalBoltClampForceKN} kN
+                  </span>
+                  <span>Bolt MMC Radial Fit</span>
+                  <span className="text-right text-cyan-300">
+                    Min {stackupReport.boltPositionalClearance.worstCaseMin} mm (Cpk {stackupReport.boltPositionalClearance.cpk})
+                  </span>
+                </div>
+              </div>
+
+              {/* Pillar 5: 3D Thermal Differential CTE & ISO 286 Multi-Alloy Running Clearance Simulator */}
+              <div
+                data-testid="thermal-stackup-panel"
+                className="p-2.5 rounded bg-[#0C101A] border border-cyan-500/35 space-y-2 text-[11px]"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-semibold text-cyan-200">
+                    Thermal CTE &amp; ISO 286 Fit ({thermalStackup.fitClass})
+                  </span>
+                  <span
+                    className={`font-mono text-[10px] font-semibold ${
+                      thermalStackup.worstJamProbabilityPct > 0.1
+                        ? 'text-rose-400'
+                        : 'text-emerald-400'
+                    }`}
+                  >
+                    Jam {thermalStackup.worstJamProbabilityPct}% · Cpk {thermalStackup.overallCpk}
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-2 gap-1.5 text-[10px] font-mono">
+                  <label className="space-y-0.5">
+                    <span className="text-[#8E9BB0]">Housing Alloy</span>
+                    <select
+                      data-testid="thermal-housing-alloy"
+                      value={housingAlloyId}
+                      onChange={(e) => {
+                        setHousingAlloyId(e.target.value);
+                        setThermalClearanceOffsetMm(0);
+                      }}
+                      className="w-full bg-[#090D16] border border-[#243047] rounded px-1.5 py-1 text-[#E8EDF5]"
+                    >
+                      {AEROSPACE_ALLOY_CTE_CATALOG.map((a) => (
+                        <option key={a.id} value={a.id}>{a.label}</option>
+                      ))}
+                    </select>
+                  </label>
+                  <label className="space-y-0.5">
+                    <span className="text-[#8E9BB0]">Rotor / Shaft Alloy</span>
+                    <select
+                      data-testid="thermal-rotor-alloy"
+                      value={rotorAlloyId}
+                      onChange={(e) => {
+                        setRotorAlloyId(e.target.value);
+                        setThermalClearanceOffsetMm(0);
+                      }}
+                      className="w-full bg-[#090D16] border border-[#243047] rounded px-1.5 py-1 text-[#E8EDF5]"
+                    >
+                      {AEROSPACE_ALLOY_CTE_CATALOG.map((a) => (
+                        <option key={a.id} value={a.id}>{a.label}</option>
+                      ))}
+                    </select>
+                  </label>
+                  <label className="space-y-0.5">
+                    <span className="text-[#8E9BB0]">Cold Temp (°C)</span>
+                    <input
+                      type="number"
+                      data-testid="thermal-min-temp"
+                      value={minTempC}
+                      onChange={(e) => {
+                        const raw = e.target.value;
+                        if (raw === '' || raw === '-') return;
+                        const next = Number(raw);
+                        if (Number.isFinite(next)) setMinTempC(Math.max(-273, Math.min(400, next)));
+                      }}
+                      className="w-full bg-[#090D16] border border-[#243047] rounded px-1.5 py-1 text-[#E8EDF5]"
+                    />
+                  </label>
+                  <label className="space-y-0.5">
+                    <span className="text-[#8E9BB0]">Hot Temp (°C)</span>
+                    <input
+                      type="number"
+                      data-testid="thermal-max-temp"
+                      value={maxTempC}
+                      onChange={(e) => {
+                        const raw = e.target.value;
+                        if (raw === '' || raw === '-') return;
+                        const next = Number(raw);
+                        if (Number.isFinite(next)) setMaxTempC(Math.max(-200, Math.min(1200, next)));
+                      }}
+                      className="w-full bg-[#090D16] border border-[#243047] rounded px-1.5 py-1 text-[#E8EDF5]"
+                    />
+                  </label>
+                </div>
+
+                <div className="grid grid-cols-4 gap-1">
+                  {(['H7/g6', 'H7/f7', 'H8/e8', 'H7/k6'] as const).map((fit) => (
+                    <button
+                      key={fit}
+                      type="button"
+                      onClick={() => {
+                        setIsoFitClass(fit);
+                        setThermalClearanceOffsetMm(0);
+                      }}
+                      className={`py-1 rounded text-[9.5px] font-mono border ${
+                        isoFitClass === fit
+                          ? 'bg-cyan-500/20 text-cyan-200 border-cyan-500/50'
+                          : 'bg-[#090D16] text-[#8E9BB0] border-[#1E2636]'
+                      }`}
+                    >
+                      {fit}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="grid grid-cols-3 gap-1 font-mono text-[9.5px] tabular-nums">
+                  {[thermalStackup.cold, thermalStackup.room, thermalStackup.hot].map((reg) => (
+                    <div
+                      key={reg.regime}
+                      className={`p-1.5 rounded border ${
+                        reg.status === 'FAIL'
+                          ? 'bg-rose-500/10 border-rose-500/40'
+                          : reg.status === 'WARN'
+                            ? 'bg-amber-500/10 border-amber-500/40'
+                            : 'bg-[#090D16] border-[#1E2636]'
+                      }`}
+                    >
+                      <div className="text-[#8E9BB0]">
+                        {reg.regime} ({reg.tempC}°C)
+                      </div>
+                      <div className="text-[#E8EDF5] font-semibold">
+                        {(reg.meanRadialClearanceMm * 1000).toFixed(1)} µm
+                      </div>
+                      <div className={reg.jamProbabilityPct > 0 ? 'text-rose-300' : 'text-emerald-400'}>
+                        Jam {reg.jamProbabilityPct}%
+                      </div>
+                    </div>
+                  ))}
+                </div>
+
+                <p className="text-[10px] text-[#CBD5E1] leading-snug">
+                  {thermalStackup.summary}
+                </p>
+
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    data-testid="btn-autotune-thermal"
+                    onClick={() => setThermalClearanceOffsetMm(thermalStackup.recommendedOffsetMm)}
+                    className="flex-1 py-1.5 px-2.5 rounded bg-cyan-500/20 hover:bg-cyan-500/35 border border-cyan-500/50 text-cyan-200 text-[10.5px] font-mono font-semibold transition-colors"
+                  >
+                    Auto-Tune Thermal Clearance ({thermalStackup.recommendedOffsetMm >= 0 ? '+' : ''}
+                    {(thermalStackup.recommendedOffsetMm * 1000).toFixed(1)} µm)
+                  </button>
+                  {thermalClearanceOffsetMm !== 0 && (
+                    <button
+                      type="button"
+                      data-testid="btn-reset-thermal"
+                      onClick={() => setThermalClearanceOffsetMm(0)}
+                      className="py-1.5 px-2 rounded bg-[#090D16] hover:bg-[#1A2438] border border-[#2A3954] text-[#94A3B8] hover:text-[#E8EDF5] text-[10px] font-mono transition-colors shrink-0"
+                    >
+                      Reset
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {/* Pareto Variance Sensitivity */}
+              <div className="space-y-2">
+                <h3 className="text-xs font-semibold text-[#CBD5E1]">
+                  Pareto Tolerance Sensitivity
+                </h3>
+                {stackupReport.contributors.map((c) => (
+                  <div key={c.id} className="space-y-1">
+                    <div className="flex items-center justify-between text-[10.5px]">
+                      <span className="text-[#CBD5E1] truncate">{c.label}</span>
+                      <span className="font-mono text-amber-300 tabular-nums shrink-0">
+                        ±{c.plusMinusTolMm.toFixed(3)} mm · {c.varianceSharePct}%
+                      </span>
+                    </div>
+                    <div className="h-1.5 rounded bg-[#0A0D14] overflow-hidden">
+                      <div
+                        className="h-full bg-gradient-to-r from-cyan-400 to-amber-400"
+                        style={{ width: `${Math.min(100, c.varianceSharePct)}%` }}
+                      />
+                    </div>
+                  </div>
+                ))}
+              </div>
+
+              <div className="p-2.5 rounded bg-emerald-500/10 border border-emerald-500/35 space-y-2">
+                <p className="text-[10.5px] text-emerald-100 leading-snug">
+                  {stackupReport.recommendation}
+                </p>
+                <button
+                  type="button"
+                  data-testid="btn-optimize-stackup"
+                  onClick={() =>
+                    setStackupOverrides((prev) => ({
+                      ...prev,
+                      groove_depth: Number(
+                        Math.max(0.02, stackupReport.dominantContributor.plusMinusTolMm * 0.55).toFixed(3),
+                      ),
+                    }))
+                  }
+                  className="w-full py-1.5 px-2.5 rounded bg-emerald-500 hover:bg-emerald-400 text-[#070B12] text-[11px] font-semibold transition-colors"
+                >
+                  Auto-Tighten Top Tolerance Driver
+                </button>
               </div>
             </div>
           )}
